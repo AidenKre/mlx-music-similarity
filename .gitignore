@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Virtual environment (uv.lock and .python-version are committed)
+.venv/
+
+# Test / lint / type-check caches
+.pytest_cache/
+.coverage
+htmlcov/
+.ruff_cache/
+.mypy_cache/
+
+# Notebooks
+.ipynb_checkpoints/
+
+# Local data, audio, and model artifacts — keep these out of git
+data/
+checkpoints/
+*.safetensors
+*.npz
+*.npy
+*.mp3
+*.flac
+*.wav
+*.m4a
+*.aiff
+*.ogg
+
+# Secrets
+.env
+
+# macOS / editors
+.DS_Store
+.idea/
+.vscode/

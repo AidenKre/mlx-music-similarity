@@ -1,6 +1,8 @@
-"""The package's folders import each other in one direction only.
+"""The parts of the package import each other in one direction only.
 
-The rules are the ones CONTRIBUTING.md gives under "Imports go one way".
+CONTRIBUTING.md states the principle under "Imports go one way". The tables here are the
+detail: a part is a folder or a module at the top of the package, and each one is either
+a folder with a list of what it may use, a shared module, or an entry point.
 """
 
 import ast
@@ -13,7 +15,8 @@ PACKAGE = "mlx_music_similarity"
 PACKAGE_DIR = Path(__file__).parent.parent / "src" / PACKAGE
 
 # The folders each folder may use, besides itself and the shared modules. A folder may
-# import nothing else from the package. A file outside these folders may import anything.
+# import nothing else from the package, and a part that is in none of these tables is
+# treated as a folder that may use no other.
 MAY_USE: dict[str, frozenset[str]] = {
     "library": frozenset({"index", "pipeline", "assets", "methods"}),
     "pipeline": frozenset({"audio", "methods"}),
@@ -23,8 +26,11 @@ MAY_USE: dict[str, frozenset[str]] = {
     "index": frozenset(),
     "assets": frozenset(),
 }
-# The modules every folder may use.
+# The modules at the bottom: every part may use them, and they import nothing from the package.
 SHARED = frozenset({"errors", "_mlx"})
+# The parts on top: they may import anything in the package, and no folder or shared
+# module may import them.
+ENTRY_POINTS = frozenset({"__init__", "__main__", "cli"})
 EVERY_FOLDER = ["library", "index", "audio", "pipeline", "methods", "nn", "assets", "cli"]
 
 
@@ -34,13 +40,16 @@ def forbidden_imports(source: str, path: str) -> list[str]:
     `path` is the source file's path relative to the package: `nn/_layers.py`,
     `methods/tagger/_method.py`, or `errors.py` for a module at the top of the package.
     """
-    folder = PurePosixPath(path).parent.parts
-    if not folder or folder[0] not in MAY_USE:
+    location = PurePosixPath(path)
+    part = location.with_suffix("").parts[0]
+    if part in ENTRY_POINTS:
         return []
-    allowed = MAY_USE[folder[0]] | SHARED | {folder[0]}
+    allowed = {part}
+    if part not in SHARED:
+        allowed |= MAY_USE.get(part, frozenset()) | SHARED
     return [
         ".".join(name)
-        for name in _imported_names(ast.parse(source), (PACKAGE, *folder))
+        for name in _imported_names(ast.parse(source), (PACKAGE, *location.parent.parts))
         if name[0] == PACKAGE and (len(name) == 1 or name[1] not in allowed)
     ]
 
@@ -201,14 +210,26 @@ def test_mlx_module_may_be_imported_from_anywhere(folder: str) -> None:
     assert forbidden_imports(source, f"{folder}/_module.py") == []
 
 
-def test_folder_the_rules_do_not_name_is_not_restricted() -> None:
+@pytest.mark.parametrize("path", ["__init__.py", "__main__.py", "cli/_module.py"])
+def test_entry_point_may_import_any_part(path: str) -> None:
     source = "from mlx_music_similarity.library import Library\n"
-    assert forbidden_imports(source, "cli/_module.py") == []
+    assert forbidden_imports(source, path) == []
 
 
-def test_module_at_the_top_of_the_package_is_not_restricted() -> None:
-    source = "from mlx_music_similarity.library import Library\n"
-    assert forbidden_imports(source, "__init__.py") == []
+@pytest.mark.parametrize("module", ["errors.py", "_mlx.py"])
+def test_shared_module_importing_a_folder_fails(module: str) -> None:
+    source = "from .library import Library\n"
+    assert forbidden_imports(source, module) == ["mlx_music_similarity.library.Library"]
+
+
+def test_shared_module_importing_the_other_shared_module_fails() -> None:
+    source = "from .errors import Problem\n"
+    assert forbidden_imports(source, "_mlx.py") == ["mlx_music_similarity.errors.Problem"]
+
+
+def test_part_the_rules_do_not_place_importing_a_folder_fails() -> None:
+    source = "from ..nn import layer\n"
+    assert forbidden_imports(source, "training/_module.py") == ["mlx_music_similarity.nn.layer"]
 
 
 def test_package_follows_the_import_rules() -> None:

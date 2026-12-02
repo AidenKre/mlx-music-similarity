@@ -202,3 +202,20 @@ class Library:
         """
         validate_key(key)
         return self._tracks.by_key(key).path
+
+    def remove(self, key: str | int) -> None:
+        """Take one track out of the library. Its audio file is left alone.
+
+        The tracks that stay keep their order. Afterwards the key is free, and so is the
+        file, so either can be given to a track that is added later.
+
+        Args:
+            key: The key of the track.
+
+        Raises:
+            TypeError: If `key` is not a `str` or an `int` (a `bool` is not accepted as an
+                `int`).
+            KeyError: If no track in the library has this key.
+        """
+        validate_key(key)
+        self._tracks.remove(key)

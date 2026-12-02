@@ -3,7 +3,7 @@
 Every test runs inside a temporary folder, so the paths here are written relative to it.
 """
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -38,11 +38,6 @@ def tracks(lib: Library) -> list[tuple[str | int, Path]]:
 def kinds(report: AddReport) -> dict[str | int, type[Exception]]:
     """Return the type of each error in the report, under the key it is recorded for."""
     return {key: type(error) for key, error in report.failed.items()}
-
-
-def make_every_file_unreadable(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stand in for the readability check, so that no test depends on file modes."""
-    monkeypatch.setattr("mlx_music_similarity.library._library._is_readable", lambda path: False)
 
 
 def test_returns_an_add_report(lib: Library) -> None:
@@ -117,9 +112,9 @@ def test_failed_maps_the_given_key_to_the_error_add_track_raises(
 
 
 def test_failed_maps_the_given_key_to_permission_error_for_an_unreadable_file(
-    lib: Library, monkeypatch: pytest.MonkeyPatch
+    lib: Library, make_every_file_unreadable: Callable[[], None]
 ) -> None:
-    make_every_file_unreadable(monkeypatch)
+    make_every_file_unreadable()
     report = lib.add_tracks({"new": "new.flac"})
     assert kinds(report) == {"new": PermissionError}
 

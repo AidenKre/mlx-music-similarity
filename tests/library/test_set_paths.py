@@ -3,6 +3,7 @@
 Every test runs inside a temporary folder, so the paths here are written relative to it.
 """
 
+from collections.abc import Callable
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -51,11 +52,6 @@ def tracks(lib: Library) -> list[tuple[str | int, Path, TrackState]]:
 def kinds(report: SetPathsReport) -> dict[str | int, type[Exception]]:
     """Return the type of each error in the report, under the key it is recorded for."""
     return {key: type(error) for key, error in report.failed.items()}
-
-
-def make_every_file_unreadable(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stand in for the readability check, so that no test depends on file modes."""
-    monkeypatch.setattr("mlx_music_similarity.library._library._is_readable", lambda path: False)
 
 
 def test_returns_a_set_paths_report(lib: Library) -> None:
@@ -187,9 +183,9 @@ def test_path_that_is_not_a_file_fails_with_the_error_set_path_raises(
 
 
 def test_unreadable_file_fails_with_permission_error(
-    lib: Library, monkeypatch: pytest.MonkeyPatch
+    lib: Library, make_every_file_unreadable: Callable[[], None]
 ) -> None:
-    make_every_file_unreadable(monkeypatch)
+    make_every_file_unreadable()
     report = lib.set_paths({"a": "free.flac"})
     assert (report.updated, kinds(report)) == ([], {"a": PermissionError})
 
@@ -247,10 +243,10 @@ def test_failed_update_leaves_an_analysed_track_as_it_was(lib: Library, path: st
 
 
 def test_unreadable_file_leaves_an_analysed_track_as_it_was(
-    lib: Library, monkeypatch: pytest.MonkeyPatch
+    lib: Library, make_every_file_unreadable: Callable[[], None]
 ) -> None:
     before = tracks(lib)
-    make_every_file_unreadable(monkeypatch)
+    make_every_file_unreadable()
     lib.set_paths({"b": "free.flac"})
     assert tracks(lib) == before
 

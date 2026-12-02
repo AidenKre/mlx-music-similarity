@@ -3,6 +3,7 @@
 Every test runs inside a temporary folder, so the paths here are written relative to it.
 """
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -32,11 +33,6 @@ def lib() -> Library:
 def tracks(lib: Library) -> list[tuple[str | int, Path, TrackState]]:
     """Return what the library holds, read from its table: nothing public lists it yet."""
     return [(track.key, track.path, track.state) for track in lib._tracks]
-
-
-def make_every_file_unreadable(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stand in for the readability check, so that no test depends on file modes."""
-    monkeypatch.setattr("mlx_music_similarity.library._library._is_readable", lambda path: False)
 
 
 @pytest.mark.parametrize("key", ["song-42", 42], ids=["str", "int"])
@@ -97,9 +93,9 @@ def test_directory_raises_is_a_directory(lib: Library) -> None:
 
 
 def test_unreadable_file_raises_permission_error(
-    lib: Library, monkeypatch: pytest.MonkeyPatch
+    lib: Library, make_every_file_unreadable: Callable[[], None]
 ) -> None:
-    make_every_file_unreadable(monkeypatch)
+    make_every_file_unreadable()
     with pytest.raises(PermissionError):
         lib.add_track("new.flac", key="new")
 
@@ -138,17 +134,17 @@ def test_duplicate_path_is_reported_before_missing_file(lib: Library) -> None:
 
 
 def test_missing_file_is_reported_before_unreadable_file(
-    lib: Library, monkeypatch: pytest.MonkeyPatch
+    lib: Library, make_every_file_unreadable: Callable[[], None]
 ) -> None:
-    make_every_file_unreadable(monkeypatch)
+    make_every_file_unreadable()
     with pytest.raises(FileNotFoundError):
         lib.add_track("missing.flac", key="new")
 
 
 def test_directory_is_reported_before_unreadable_file(
-    lib: Library, monkeypatch: pytest.MonkeyPatch
+    lib: Library, make_every_file_unreadable: Callable[[], None]
 ) -> None:
-    make_every_file_unreadable(monkeypatch)
+    make_every_file_unreadable()
     with pytest.raises(IsADirectoryError):
         lib.add_track("albums", key="new")
 
@@ -182,10 +178,10 @@ def test_rejected_track_leaves_the_library_unchanged(
 
 
 def test_unreadable_file_leaves_the_library_unchanged(
-    lib: Library, monkeypatch: pytest.MonkeyPatch
+    lib: Library, make_every_file_unreadable: Callable[[], None]
 ) -> None:
     before = tracks(lib)
-    make_every_file_unreadable(monkeypatch)
+    make_every_file_unreadable()
     with pytest.raises(PermissionError):
         lib.add_track("new.flac", key="new")
     assert tracks(lib) == before

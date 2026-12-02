@@ -12,12 +12,14 @@ from .errors import (
     MissingWeightsError,
     NotAnalyzedError,
 )
+from .library._library import Library
 
 __all__ = [
     "AnalysisError",
     "AudioDecodeError",
     "DuplicateKeyError",
     "DuplicatePathError",
+    "Library",
     "LibraryError",
     "LibraryFormatError",
     "MethodMismatchError",

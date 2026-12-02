@@ -78,17 +78,11 @@ class Library:
 
     def __len__(self) -> int:
         """Count the tracks, whether or not they have been analysed."""
-        return sum(1 for _ in self._tracks)
+        return len(self._tracks)
 
     def __contains__(self, key: object) -> bool:
         """Say whether a track has this key. For a value that cannot be a key, the answer is no."""
-        if not _is_key(key):
-            return False
-        try:
-            self._tracks.by_key(key)
-        except KeyError:
-            return False
-        return True
+        return _is_key(key) and key in self._tracks
 
     def __iter__(self) -> Iterator[str | int]:
         """Go through the keys of the tracks, in the order the tracks were added."""

@@ -1,8 +1,9 @@
 """The library: the object that a caller registers tracks with."""
 
 import os
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
+from typing import TypeGuard
 
 from mlx_music_similarity.errors import LibraryError
 from mlx_music_similarity.library._reports import AddReport
@@ -17,6 +18,15 @@ from mlx_music_similarity.library._tracks import (
 def _is_readable(path: Path) -> bool:
     """Say whether the current user may read what is at `path`, without opening it."""
     return os.access(path, os.R_OK)
+
+
+def _is_key(key: object) -> TypeGuard[str | int]:
+    """Say whether `key` is of a type that a track key may have."""
+    try:
+        validate_key(key)
+    except TypeError:
+        return False
+    return True
 
 
 def _check_path_type(path: object) -> None:
@@ -65,6 +75,32 @@ class Library:
     def __init__(self) -> None:
         """Start with no tracks."""
         self._tracks = TrackTable()
+
+    def __len__(self) -> int:
+        """Count the tracks, whether or not they have been analysed."""
+        return sum(1 for _ in self._tracks)
+
+    def __contains__(self, key: object) -> bool:
+        """Say whether a track has this key. For a value that cannot be a key, the answer is no."""
+        if not _is_key(key):
+            return False
+        try:
+            self._tracks.by_key(key)
+        except KeyError:
+            return False
+        return True
+
+    def __iter__(self) -> Iterator[str | int]:
+        """Go through the keys of the tracks, in the order the tracks were added."""
+        return (track.key for track in self._tracks)
+
+    @property
+    def method(self) -> None:
+        """The method the tracks were analysed with, or `None` while none has been analysed.
+
+        This can be read but not assigned.
+        """
+        return None
 
     def add_track(self, path: str | os.PathLike[str], *, key: str | int | None = None) -> str | int:
         """Register one track. The file is looked for but not opened, and no audio is read.
@@ -145,3 +181,17 @@ class Library:
             else:
                 added.append(key)
         return AddReport(added, failed)
+
+    def get_path(self, key: str | int) -> Path:
+        """Return the path stored for a track: absolute, with symlinks followed.
+
+        Args:
+            key: The key of the track.
+
+        Raises:
+            TypeError: If `key` is not a `str` or an `int` (a `bool` is not accepted as an
+                `int`).
+            KeyError: If no track in the library has this key.
+        """
+        validate_key(key)
+        return self._tracks.by_key(key).path

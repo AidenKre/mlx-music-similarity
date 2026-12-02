@@ -73,6 +73,14 @@ class TrackTable:
         """Go through the tracks, first added first."""
         return iter(self._by_key.values())
 
+    def __len__(self) -> int:
+        """Count the tracks."""
+        return len(self._by_key)
+
+    def __contains__(self, key: str | int) -> bool:
+        """Say whether a track here has this key."""
+        return key in self._by_key
+
     def add(self, key: str | int, path: Path) -> Track:
         """Add a pending track after the ones already here, and return it.
 

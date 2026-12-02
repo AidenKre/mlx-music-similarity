@@ -232,3 +232,22 @@ def test_removing_an_absent_key_raises_key_error() -> None:
     table.add("a", MUSIC / "a.mp3")
     with pytest.raises(KeyError):
         table.remove("b")
+
+
+def test_table_counts_its_tracks() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    table.add("b", MUSIC / "b.mp3")
+    assert len(table) == 2
+
+
+def test_key_of_a_track_is_in_the_table() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    assert "a" in table
+
+
+def test_key_of_no_track_is_not_in_the_table() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    assert "b" not in table

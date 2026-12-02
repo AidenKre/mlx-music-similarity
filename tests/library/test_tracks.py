@@ -378,3 +378,140 @@ def test_checking_a_path_change_changes_nothing() -> None:
     assert added.path == MUSIC / "a.mp3"
     assert table.by_path(MUSIC / "a.mp3") is added
     assert table.by_path(MUSIC / "moved.mp3") is None
+
+
+def paths_in(table: TrackTable) -> dict[str | int, Path]:
+    """Return the path of each track in the table, under its key, in the order of the tracks."""
+    return {track.key: track.path for track in table}
+
+
+@pytest.fixture
+def trio() -> TrackTable:
+    """A table with the tracks "a", "b" and "c", in that order, each at the file named after it."""
+    table = TrackTable()
+    for key in ["a", "b", "c"]:
+        table.add(key, MUSIC / f"{key}.mp3")
+    return table
+
+
+def test_setting_paths_together_changes_the_path_of_each_track(trio: TrackTable) -> None:
+    trio.set_paths({"c": MUSIC / "moved.mp3", "a": MUSIC / "other.mp3"})
+    assert paths_in(trio) == {
+        "a": MUSIC / "other.mp3",
+        "b": MUSIC / "b.mp3",
+        "c": MUSIC / "moved.mp3",
+    }
+
+
+def test_two_tracks_can_swap_paths_when_set_together(trio: TrackTable) -> None:
+    trio.set_paths({"a": MUSIC / "b.mp3", "b": MUSIC / "a.mp3"})
+    assert paths_in(trio) == {"a": MUSIC / "b.mp3", "b": MUSIC / "a.mp3", "c": MUSIC / "c.mp3"}
+
+
+def test_three_tracks_can_pass_their_paths_round_when_set_together(trio: TrackTable) -> None:
+    trio.set_paths({"a": MUSIC / "b.mp3", "b": MUSIC / "c.mp3", "c": MUSIC / "a.mp3"})
+    assert paths_in(trio) == {"a": MUSIC / "b.mp3", "b": MUSIC / "c.mp3", "c": MUSIC / "a.mp3"}
+
+
+@pytest.mark.parametrize("order", [["a", "b"], ["b", "a"]], ids=["taker first", "leaver first"])
+def test_track_can_take_the_path_another_leaves_when_set_together(
+    trio: TrackTable, order: list[str]
+) -> None:
+    paths = {"a": MUSIC / "b.mp3", "b": MUSIC / "moved.mp3"}
+    trio.set_paths({key: paths[key] for key in order})
+    assert paths_in(trio) == {"a": MUSIC / "b.mp3", "b": MUSIC / "moved.mp3", "c": MUSIC / "c.mp3"}
+
+
+def test_tracks_are_found_by_the_paths_they_swapped() -> None:
+    table = TrackTable()
+    first = table.add("a", MUSIC / "a.mp3")
+    second = table.add("b", MUSIC / "b.mp3")
+    table.set_paths({"a": MUSIC / "b.mp3", "b": MUSIC / "a.mp3"})
+    assert table.by_path(MUSIC / "b.mp3") is first
+    assert table.by_path(MUSIC / "a.mp3") is second
+
+
+def test_setting_paths_together_frees_a_path_that_no_track_has_afterwards(trio: TrackTable) -> None:
+    trio.set_paths({"a": MUSIC / "b.mp3", "b": MUSIC / "moved.mp3"})
+    assert trio.by_path(MUSIC / "a.mp3") is None
+    added = trio.add("d", MUSIC / "a.mp3")
+    assert trio.by_path(MUSIC / "a.mp3") is added
+
+
+def test_setting_paths_together_keeps_the_tracks_in_their_positions(trio: TrackTable) -> None:
+    trio.set_paths({"c": MUSIC / "a.mp3", "a": MUSIC / "c.mp3"})
+    assert [track.key for track in trio] == ["a", "b", "c"]
+
+
+def test_setting_paths_together_leaves_the_states_of_the_tracks_alone(trio: TrackTable) -> None:
+    trio.by_key("a").state = TrackState.ANALYSED
+    trio.set_paths({"a": MUSIC / "b.mp3", "b": MUSIC / "a.mp3"})
+    assert [track.state for track in trio] == [
+        TrackState.ANALYSED,
+        TrackState.PENDING,
+        TrackState.PENDING,
+    ]
+
+
+def test_path_a_track_already_has_may_be_among_paths_set_together(trio: TrackTable) -> None:
+    kept = trio.by_key("a")
+    trio.set_paths({"a": MUSIC / "a.mp3", "b": MUSIC / "moved.mp3"})
+    assert kept.path == MUSIC / "a.mp3"
+    assert trio.by_path(MUSIC / "a.mp3") is kept
+
+
+def test_setting_no_paths_together_changes_nothing(trio: TrackTable) -> None:
+    before = paths_in(trio)
+    trio.set_paths({})
+    assert paths_in(trio) == before
+
+
+def test_path_of_a_track_that_stays_is_a_duplicate_path_when_set_together(trio: TrackTable) -> None:
+    with pytest.raises(DuplicatePathError):
+        trio.set_paths({"a": MUSIC / "moved.mp3", "b": MUSIC / "c.mp3"})
+
+
+def test_path_of_a_track_set_to_its_own_path_is_a_duplicate_path_when_set_together(
+    trio: TrackTable,
+) -> None:
+    with pytest.raises(DuplicatePathError):
+        trio.set_paths({"a": MUSIC / "b.mp3", "b": MUSIC / "b.mp3"})
+
+
+def test_same_path_for_two_tracks_is_a_duplicate_path_when_set_together(trio: TrackTable) -> None:
+    with pytest.raises(DuplicatePathError):
+        trio.set_paths({"a": MUSIC / "moved.mp3", "b": MUSIC / "moved.mp3"})
+
+
+def test_same_path_for_two_tracks_is_a_duplicate_path_even_if_its_holder_leaves(
+    trio: TrackTable,
+) -> None:
+    with pytest.raises(DuplicatePathError):
+        trio.set_paths({"a": MUSIC / "c.mp3", "b": MUSIC / "c.mp3", "c": MUSIC / "moved.mp3"})
+
+
+def test_absent_key_among_paths_set_together_raises_key_error(trio: TrackTable) -> None:
+    with pytest.raises(KeyError):
+        trio.set_paths({"a": MUSIC / "moved.mp3", "d": MUSIC / "d.mp3"})
+
+
+@pytest.mark.parametrize(
+    ("paths", "error"),
+    [
+        ({"a": MUSIC / "moved.mp3", "b": MUSIC / "c.mp3"}, DuplicatePathError),
+        ({"a": MUSIC / "moved.mp3", "b": MUSIC / "moved.mp3"}, DuplicatePathError),
+        ({"a": MUSIC / "moved.mp3", "d": MUSIC / "d.mp3"}, KeyError),
+    ],
+    ids=["path of a track that stays", "same path twice", "absent key"],
+)
+def test_rejected_paths_set_together_leave_the_table_unchanged(
+    trio: TrackTable, paths: dict[str | int, Path], error: type[Exception]
+) -> None:
+    before = paths_in(trio)
+    holders = {path: trio.by_path(path) for path in before.values()}
+    with pytest.raises(error):
+        trio.set_paths(paths)
+    assert paths_in(trio) == before
+    assert {path: trio.by_path(path) for path in before.values()} == holders
+    assert trio.by_path(MUSIC / "moved.mp3") is None
+    assert trio.by_path(MUSIC / "d.mp3") is None

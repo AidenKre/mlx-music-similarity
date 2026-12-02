@@ -15,3 +15,17 @@ class AddReport:
 
     added: list[str | int]
     failed: dict[str | int, Exception]
+
+
+@dataclass(frozen=True)
+class SetPathsReport:
+    """What came of a batch of path changes. Its attributes cannot be set again or deleted.
+
+    Attributes:
+        updated: The keys of the tracks whose change was made, in the order they were given.
+        failed: The changes that were not made. Each is under the key it was given for,
+            with the error that stopped it.
+    """
+
+    updated: list[str | int]
+    failed: dict[str | int, Exception]

@@ -5,8 +5,8 @@ from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import TypeGuard
 
-from mlx_music_similarity.errors import LibraryError
-from mlx_music_similarity.library._reports import AddReport
+from mlx_music_similarity.errors import DuplicatePathError, LibraryError
+from mlx_music_similarity.library._reports import AddReport, SetPathsReport
 from mlx_music_similarity.library._tracks import (
     TrackState,
     TrackTable,
@@ -84,6 +84,44 @@ def _read_batch(
     for path in paths:
         _check_path_type(path)
     return [(default_key(path), path) for path in paths]
+
+
+def _changes_that_fit(table: TrackTable, wanted: Mapping[str | int, Path]) -> dict[str | int, Path]:
+    """Pick, from path changes that could each be made alone, those that can be made together.
+
+    A change is left out when another track would have its path once the rest are made:
+    a track that stays where it is, or the track of a change that comes earlier in `wanted`
+    and aims at the same path. Leaving a change out makes its track stay where it is, so
+    this is followed through until nothing more has to be left out. The work grows with
+    the number of changes, not with the number of tracks.
+
+    Args:
+        table: The tracks as they are now.
+        wanted: The new path of each track, normalised, under the key of the track. Every
+            key is in `table`.
+
+    Returns:
+        The changes to make, in the order they have in `wanted`.
+    """
+    # A track that is given the path it already has stays where it is, like one not named.
+    moves = {key: path for key, path in wanted.items() if table.by_key(key).path != path}
+    first_to: dict[Path, str | int] = {}
+    to_drop: list[str | int] = []
+    for key, path in moves.items():
+        holder = table.by_path(path)
+        stays = holder is not None and holder.key not in moves
+        if stays or first_to.setdefault(path, key) != key:
+            to_drop.append(key)
+    dropped: set[str | int] = set()
+    while to_drop:
+        key = to_drop.pop()
+        if key not in dropped:
+            dropped.add(key)
+            # Its track stays after all, so the move that was to take its place fails too.
+            follower = first_to.get(table.by_key(key).path)
+            if follower is not None:
+                to_drop.append(follower)
+    return {key: path for key, path in wanted.items() if key not in dropped}
 
 
 class Library:
@@ -255,6 +293,82 @@ class Library:
         track = self._tracks.set_path(key, location)
         if not keep_analysis:
             track.state = TrackState.PENDING
+
+    def set_paths(
+        self,
+        paths: Mapping[str | int, str | os.PathLike[str]],
+        *,
+        keep_analysis: bool = False,
+    ) -> SetPathsReport:
+        """Change which file each of many tracks is read from, noting failures instead of raising.
+
+        Each change is what `set_path` would make, and one that fails does not stop the
+        others. A change that fails leaves its track as it was: its path, and whether it
+        is analysed. The files are looked for but not opened.
+
+        Whether a path is taken is judged by where the tracks are once every change that
+        is made has been made, not one change at a time. So a track may be given the path
+        that another track of the same call leaves, and two tracks may swap their paths.
+        A change fails when its path would then belong to another track. This is so for
+        the path of a track that stays where it is, whether because it is not named in
+        `paths`, or is given the path it already has, or because its own change fails.
+        When two changes would move their tracks to the same path, the one that comes
+        later in `paths` fails.
+
+        Args:
+            paths: Where the audio file of each track is now, under the key of the track.
+            keep_analysis: What becomes of the analysis of the tracks, as for `set_path`.
+                It holds for every track whose change is made.
+
+        Returns:
+            A report of the keys whose change was made and of the changes that failed. A
+            key that no track has fails with a `KeyError`. A path that would belong to
+            another track fails with a `DuplicatePathError`, also when there is no usable
+            file at it. Any other path fails with the `FileNotFoundError`,
+            `IsADirectoryError` or `PermissionError` that `set_path` raises for it.
+
+        Raises:
+            TypeError: If `paths` is not a mapping, or has a key that is not a `str` or an
+                `int` (a `bool` is not accepted as an `int`), or a path that is not a `str`
+                or an `os.PathLike`, or if `keep_analysis` is not a `bool`. Nothing has
+                been changed when this is raised.
+        """
+        if not isinstance(paths, Mapping):
+            raise TypeError(f"paths must be a mapping from key to path, not {type(paths).__name__}")
+        if not isinstance(keep_analysis, bool):
+            raise TypeError(f"keep_analysis must be a bool, not {type(keep_analysis).__name__}")
+        batch = _read_batch(paths)
+        # First each change on its own: it needs a track, and a file that could be read.
+        locations: dict[str | int, Path] = {}
+        file_errors: dict[str | int, OSError] = {}
+        for key, path in batch:
+            if key in self._tracks:
+                locations[key] = normalise_path(path)
+                try:
+                    _check_file(locations[key])
+                except OSError as error:
+                    file_errors[key] = error
+        usable = {key: path for key, path in locations.items() if key not in file_errors}
+        # Then the changes together. Nothing has been changed up to here.
+        changes = _changes_that_fit(self._tracks, usable)
+        self._tracks.set_paths(changes)
+        if not keep_analysis:
+            for key in changes:
+                self._tracks.by_key(key).state = TrackState.PENDING
+        failed: dict[str | int, Exception] = {}
+        for key, _ in batch:
+            if key not in locations:
+                failed[key] = KeyError(key)
+            elif key not in changes:
+                # As in `set_path`, another track having the path comes before the file. A
+                # change whose file is usable was left out only because of such a track.
+                try:
+                    self._tracks.check_path_change(key, locations[key])
+                except DuplicatePathError as error:
+                    failed[key] = error
+                else:
+                    failed[key] = file_errors[key]
+        return SetPathsReport(list(changes), failed)
 
     def remove(self, key: str | int) -> None:
         """Take one track out of the library. Its audio file is left alone.

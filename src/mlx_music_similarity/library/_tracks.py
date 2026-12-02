@@ -1,7 +1,7 @@
 """The tracks of a library: checks on the key and path of a track, and the table that holds them."""
 
 import os
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -159,6 +159,44 @@ class TrackTable:
             raise DuplicatePathError(
                 f"{path} is already in the library, under the key {holder.key!r}"
             )
+
+    def set_paths(self, paths: Mapping[str | int, Path]) -> None:
+        """Give several tracks other paths in one step, so that a path can pass between them.
+
+        Only the paths as they are after the whole step have to differ from one another. So
+        one track may take the path that another leaves in the same step, and two tracks
+        may swap theirs. Each track stays where it is in the order, and its state is not
+        touched. A track may be given the path it already has. When an error is raised,
+        nothing has been changed. The work grows with the number of paths given, not with
+        the number of tracks here.
+
+        Args:
+            paths: The new path of each track, already normalised, under the key of the
+                track.
+
+        Raises:
+            KeyError: If no track here has one of the keys.
+            DuplicatePathError: If two tracks would have the same path afterwards: two of
+                those named in `paths`, or one of them and a track that is not named.
+        """
+        tracks = [self._by_key[key] for key in paths]
+        takers: dict[Path, str | int] = {}
+        for key, path in paths.items():
+            holder = self._by_path.get(path)
+            if holder is not None and holder.key not in paths:
+                raise DuplicatePathError(
+                    f"{path} is already in the library, under the key {holder.key!r}"
+                )
+            # A holder named in `paths` is this track or leaves, unless two tracks aim here.
+            taker = takers.setdefault(path, key)
+            if taker != key:
+                raise DuplicatePathError(f"{path} cannot be the path of both {taker!r} and {key!r}")
+        # Every old path is let go of before any new one is taken, whatever the order.
+        for track in tracks:
+            del self._by_path[track.path]
+        for track, path in zip(tracks, paths.values(), strict=True):
+            track.path = path
+            self._by_path[path] = track
 
     def remove(self, key: str | int) -> None:
         """Take the track with this key out, so that its key and its path can be used again.

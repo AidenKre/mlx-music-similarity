@@ -12,9 +12,8 @@ import pytest
 PACKAGE = "mlx_music_similarity"
 PACKAGE_DIR = Path(__file__).parent.parent / "src" / PACKAGE
 
-# The folders each folder may use. The rules cover only the folders that are keys here:
-# any other name in the package may be imported from anywhere, and a file outside these
-# folders may import anything.
+# The folders each folder may use, besides itself and the shared modules. A folder may
+# import nothing else from the package. A file outside these folders may import anything.
 MAY_USE: dict[str, frozenset[str]] = {
     "library": frozenset({"index", "pipeline", "assets", "methods"}),
     "pipeline": frozenset({"audio", "methods"}),
@@ -24,6 +23,8 @@ MAY_USE: dict[str, frozenset[str]] = {
     "index": frozenset(),
     "assets": frozenset(),
 }
+# The modules every folder may use.
+SHARED = frozenset({"errors", "_mlx"})
 EVERY_FOLDER = ["library", "index", "audio", "pipeline", "methods", "nn", "assets", "cli"]
 
 
@@ -36,12 +37,11 @@ def forbidden_imports(source: str, path: str) -> list[str]:
     folder = PurePosixPath(path).parent.parts
     if not folder or folder[0] not in MAY_USE:
         return []
-    own = folder[0]
-    forbidden = MAY_USE.keys() - MAY_USE[own] - {own}
+    allowed = MAY_USE[folder[0]] | SHARED | {folder[0]}
     return [
         ".".join(name)
         for name in _imported_names(ast.parse(source), (PACKAGE, *folder))
-        if len(name) > 1 and name[0] == PACKAGE and name[1] in forbidden
+        if name[0] == PACKAGE and (len(name) == 1 or name[1] not in allowed)
     ]
 
 
@@ -100,6 +100,26 @@ def test_index_importing_audio_fails() -> None:
 def test_importing_a_folder_missing_from_the_importers_list_fails() -> None:
     source = "from mlx_music_similarity.audio import decode\n"
     assert forbidden_imports(source, "library/_module.py") == ["mlx_music_similarity.audio.decode"]
+
+
+def test_folder_importing_the_command_line_fails() -> None:
+    source = "from mlx_music_similarity.cli import main\n"
+    assert forbidden_imports(source, "library/_module.py") == ["mlx_music_similarity.cli.main"]
+
+
+def test_folder_importing_a_name_from_the_top_of_the_package_fails() -> None:
+    source = "from mlx_music_similarity import Library\n"
+    assert forbidden_imports(source, "nn/_module.py") == ["mlx_music_similarity.Library"]
+
+
+def test_folder_importing_the_package_itself_fails() -> None:
+    source = "import mlx_music_similarity\n"
+    assert forbidden_imports(source, "nn/_module.py") == ["mlx_music_similarity"]
+
+
+def test_folder_importing_a_part_the_rules_do_not_place_fails() -> None:
+    source = "from mlx_music_similarity.training import loop\n"
+    assert forbidden_imports(source, "nn/_module.py") == ["mlx_music_similarity.training.loop"]
 
 
 def test_import_statement_is_checked() -> None:

@@ -1,8 +1,11 @@
 """The library: the object that a caller registers tracks with."""
 
 import os
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
+from mlx_music_similarity.errors import LibraryError
+from mlx_music_similarity.library._reports import AddReport
 from mlx_music_similarity.library._tracks import (
     TrackTable,
     default_key,
@@ -14,6 +17,46 @@ from mlx_music_similarity.library._tracks import (
 def _is_readable(path: Path) -> bool:
     """Say whether the current user may read what is at `path`, without opening it."""
     return os.access(path, os.R_OK)
+
+
+def _check_path_type(path: object) -> None:
+    """Check that one path of a batch is of a type that a path may have.
+
+    Raises:
+        TypeError: If `path` is not a `str` or an `os.PathLike`.
+    """
+    if not isinstance(path, str | os.PathLike):
+        raise TypeError(f"every path must be a str or an os.PathLike, not {type(path).__name__}")
+
+
+def _read_batch(
+    tracks: Iterable[str | os.PathLike[str]] | Mapping[str | int, str | os.PathLike[str]],
+) -> list[tuple[str | int, str | os.PathLike[str]]]:
+    """Read a batch to its end and return the key and path of each track, in input order.
+
+    A track that comes without a key is given the one it would get if added on its own.
+
+    Raises:
+        TypeError: If `tracks` is one path, or cannot be iterated over, or holds a path or
+            a key of a wrong type.
+    """
+    expected = "tracks must be an iterable of paths or a mapping from key to path"
+    if isinstance(tracks, str | os.PathLike):
+        raise TypeError(f"{expected}, not one path")
+    if isinstance(tracks, Mapping):
+        batch = list(tracks.items())
+        for key, path in batch:
+            validate_key(key)
+            _check_path_type(path)
+        return batch
+    try:
+        iterator = iter(tracks)
+    except TypeError:
+        raise TypeError(f"{expected}, not {type(tracks).__name__}") from None
+    paths = list(iterator)
+    for path in paths:
+        _check_path_type(path)
+    return [(default_key(path), path) for path in paths]
 
 
 class Library:
@@ -64,3 +107,41 @@ class Library:
             raise PermissionError(f"{location} cannot be read by the current user")
         self._tracks.add(key, location)
         return key
+
+    def add_tracks(
+        self,
+        tracks: Iterable[str | os.PathLike[str]] | Mapping[str | int, str | os.PathLike[str]],
+    ) -> AddReport:
+        """Add a batch of tracks, noting each one that is turned away instead of raising.
+
+        The tracks are taken in the order given, and each is handled as `add_track` would
+        handle it. One that fails does not stop the others from being added. A key or a
+        file that comes twice in one batch is added the first time and turned away after.
+
+        The whole of `tracks` is read, and the type of every key and path in it checked,
+        before the first track is added.
+
+        Args:
+            tracks: Either the paths of the audio files, each of which gets the key that
+                `add_track` gives a track added without one, or a mapping from the key of
+                each track to its path.
+
+        Returns:
+            A report of the keys that were added and of the tracks that were not.
+
+        Raises:
+            TypeError: If `tracks` is one path rather than a collection of them, or cannot
+                be iterated over, or holds a path that is not a `str` or an `os.PathLike`,
+                or is a mapping with a key that is not a `str` or an `int` (a `bool` is not
+                accepted as an `int`). Nothing has been added when this is raised.
+        """
+        added: list[str | int] = []
+        failed: dict[str | int, Exception] = {}
+        for key, path in _read_batch(tracks):
+            try:
+                self.add_track(path, key=key)
+            except (OSError, LibraryError) as error:
+                failed[key] = error
+            else:
+                added.append(key)
+        return AddReport(added, failed)

@@ -13,8 +13,10 @@ from .errors import (
     NotAnalyzedError,
 )
 from .library._library import Library
+from .library._reports import AddReport
 
 __all__ = [
+    "AddReport",
     "AnalysisError",
     "AudioDecodeError",
     "DuplicateKeyError",

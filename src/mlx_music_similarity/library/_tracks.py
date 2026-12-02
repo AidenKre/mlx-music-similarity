@@ -47,7 +47,7 @@ class Track:
     """One track of a library: its key, the path stored for it, and its state.
 
     The table finds a track through its key and its path, so neither is to be reassigned
-    here. The state may be.
+    here: a path is changed through the table. The state may be.
     """
 
     key: str | int
@@ -124,6 +124,41 @@ class TrackTable:
     def by_path(self, path: Path) -> Track | None:
         """Return the track with this normalised path, or `None` if there is none."""
         return self._by_path.get(path)
+
+    def set_path(self, key: str | int, path: Path) -> Track:
+        """Give the track with this key another path, and return the track.
+
+        The track stays where it is in the order, and its state is not touched. The path it
+        had can be used again. Giving a track the path it already has changes nothing.
+
+        Args:
+            key: The key of the track.
+            path: Its new path, already normalised.
+
+        Raises:
+            KeyError: If no track here has this key.
+            DuplicatePathError: If a track with another key has this path.
+        """
+        self.check_path_change(key, path)
+        track = self._by_key[key]
+        del self._by_path[track.path]
+        track.path = path
+        self._by_path[path] = track
+        return track
+
+    def check_path_change(self, key: str | int, path: Path) -> None:
+        """Check that the track with this key could be given this normalised path.
+
+        Raises:
+            KeyError: If no track here has this key.
+            DuplicatePathError: If a track with another key has this path.
+        """
+        track = self._by_key[key]
+        holder = self._by_path.get(path)
+        if holder is not None and holder is not track:
+            raise DuplicatePathError(
+                f"{path} is already in the library, under the key {holder.key!r}"
+            )
 
     def remove(self, key: str | int) -> None:
         """Take the track with this key out, so that its key and its path can be used again.

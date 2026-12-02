@@ -251,3 +251,130 @@ def test_key_of_no_track_is_not_in_the_table() -> None:
     table = TrackTable()
     table.add("a", MUSIC / "a.mp3")
     assert "b" not in table
+
+
+def test_setting_a_path_changes_the_path_of_the_track() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    table.set_path("a", MUSIC / "moved.mp3")
+    assert table.by_key("a").path == MUSIC / "moved.mp3"
+
+
+def test_setting_a_path_returns_the_track() -> None:
+    table = TrackTable()
+    added = table.add("a", MUSIC / "a.mp3")
+    assert table.set_path("a", MUSIC / "moved.mp3") is added
+
+
+def test_track_is_found_by_the_path_it_was_set_to() -> None:
+    table = TrackTable()
+    added = table.add("a", MUSIC / "a.mp3")
+    table.set_path("a", MUSIC / "moved.mp3")
+    assert table.by_path(MUSIC / "moved.mp3") is added
+
+
+def test_setting_a_path_frees_the_old_path() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    table.set_path("a", MUSIC / "moved.mp3")
+    assert table.by_path(MUSIC / "a.mp3") is None
+    added = table.add("b", MUSIC / "a.mp3")
+    assert table.by_path(MUSIC / "a.mp3") is added
+
+
+def test_setting_a_path_keeps_the_track_in_its_position() -> None:
+    table = TrackTable()
+    for key in ["b", "a", "c"]:
+        table.add(key, MUSIC / f"{key}.mp3")
+    table.set_path("a", MUSIC / "moved.mp3")
+    assert [track.key for track in table] == ["b", "a", "c"]
+
+
+def test_setting_a_path_leaves_the_state_of_the_track_alone() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3").state = TrackState.ANALYSED
+    table.set_path("a", MUSIC / "moved.mp3")
+    assert table.by_key("a").state is TrackState.ANALYSED
+
+
+def test_setting_the_path_a_track_already_has_keeps_it_found_by_that_path() -> None:
+    table = TrackTable()
+    added = table.add("a", MUSIC / "a.mp3")
+    table.set_path("a", MUSIC / "a.mp3")
+    assert added.path == MUSIC / "a.mp3"
+    assert table.by_path(MUSIC / "a.mp3") is added
+
+
+def test_setting_the_path_of_another_track_is_a_duplicate_path() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    table.add("b", MUSIC / "b.mp3")
+    with pytest.raises(DuplicatePathError):
+        table.set_path("a", MUSIC / "b.mp3")
+
+
+def test_setting_the_path_of_an_absent_key_raises_key_error() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    with pytest.raises(KeyError):
+        table.set_path("b", MUSIC / "b.mp3")
+
+
+def test_rejected_path_leaves_the_table_unchanged() -> None:
+    table = TrackTable()
+    first = table.add("a", MUSIC / "a.mp3")
+    second = table.add("b", MUSIC / "b.mp3")
+    with pytest.raises(DuplicatePathError):
+        table.set_path("a", MUSIC / "b.mp3")
+    with pytest.raises(KeyError):
+        table.set_path("c", MUSIC / "c.mp3")
+    assert [(track.key, track.path) for track in table] == [
+        ("a", MUSIC / "a.mp3"),
+        ("b", MUSIC / "b.mp3"),
+    ]
+    assert table.by_path(MUSIC / "a.mp3") is first
+    assert table.by_path(MUSIC / "b.mp3") is second
+    assert table.by_path(MUSIC / "c.mp3") is None
+
+
+def test_path_that_no_track_has_passes_the_check_for_a_path_change() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    table.check_path_change("a", MUSIC / "moved.mp3")
+
+
+def test_path_the_track_already_has_passes_the_check_for_a_path_change() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    table.check_path_change("a", MUSIC / "a.mp3")
+
+
+def test_path_of_another_track_fails_the_check_for_a_path_change() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    table.add("b", MUSIC / "b.mp3")
+    with pytest.raises(DuplicatePathError):
+        table.check_path_change("a", MUSIC / "b.mp3")
+
+
+def test_absent_key_fails_the_check_for_a_path_change() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    with pytest.raises(KeyError):
+        table.check_path_change("b", MUSIC / "b.mp3")
+
+
+def test_absent_key_is_reported_before_the_path_of_another_track() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    with pytest.raises(KeyError):
+        table.check_path_change("b", MUSIC / "a.mp3")
+
+
+def test_checking_a_path_change_changes_nothing() -> None:
+    table = TrackTable()
+    added = table.add("a", MUSIC / "a.mp3")
+    table.check_path_change("a", MUSIC / "moved.mp3")
+    assert added.path == MUSIC / "a.mp3"
+    assert table.by_path(MUSIC / "a.mp3") is added
+    assert table.by_path(MUSIC / "moved.mp3") is None

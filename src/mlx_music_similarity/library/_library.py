@@ -203,6 +203,53 @@ class Library:
         validate_key(key)
         return self._tracks.by_key(key).path
 
+    def set_path(
+        self, key: str | int, path: str | os.PathLike[str], *, keep_analysis: bool = False
+    ) -> None:
+        """Change which file a track is read from. The file is looked for but not opened.
+
+        The track keeps its key, also when that key was the text of its old path, and its
+        place in the order of the tracks. The problems listed under Raises are looked for
+        in that order, and the first one found is raised. When one is raised, the library
+        is left as it was.
+
+        Args:
+            key: The key of the track.
+            path: Where the audio file is now.
+            keep_analysis: What becomes of the analysis of the track. By default it is
+                dropped and the track is pending again, even when `path` is the path the
+                track already has, so this is also the way to have one track analysed
+                anew. Pass `True` when the same audio has only moved: the track then stays
+                as it is, analysed or pending. Whether the new file does hold the same
+                audio is not checked.
+
+        Raises:
+            TypeError: If `key` is not a `str` or an `int` (a `bool` is not accepted as an
+                `int`), or if `path` is not a `str` or an `os.PathLike`, or if
+                `keep_analysis` is not a `bool`.
+            KeyError: If no track in the library has this key.
+            DuplicatePathError: If another track in the library has this file, however the
+                path to it was written.
+            FileNotFoundError: If there is nothing at `path`.
+            IsADirectoryError: If `path` leads to a directory.
+            PermissionError: If the current user may not read the file.
+        """
+        validate_key(key)
+        location = normalise_path(path)
+        if not isinstance(keep_analysis, bool):
+            raise TypeError(f"keep_analysis must be a bool, not {type(keep_analysis).__name__}")
+        # Nothing is changed until every check has passed, so a failure needs no undoing.
+        self._tracks.check_path_change(key, location)
+        if not location.exists():
+            raise FileNotFoundError(f"there is no file at {location}")
+        if location.is_dir():
+            raise IsADirectoryError(f"{location} is a directory, not a file")
+        if not _is_readable(location):
+            raise PermissionError(f"{location} cannot be read by the current user")
+        track = self._tracks.set_path(key, location)
+        if not keep_analysis:
+            track.state = TrackState.PENDING
+
     def remove(self, key: str | int) -> None:
         """Take one track out of the library. Its audio file is left alone.
 

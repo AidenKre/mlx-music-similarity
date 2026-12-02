@@ -56,6 +56,21 @@ def _check_path_type(path: object) -> None:
         raise TypeError(f"every path must be a str or an os.PathLike, not {type(path).__name__}")
 
 
+def _read_mapping(
+    paths: Mapping[str | int, str | os.PathLike[str]],
+) -> list[tuple[str | int, str | os.PathLike[str]]]:
+    """Return each key of a mapping from key to path with its path, in input order.
+
+    Raises:
+        TypeError: If the mapping holds a key or a path of a wrong type.
+    """
+    batch = list(paths.items())
+    for key, path in batch:
+        validate_key(key)
+        _check_path_type(path)
+    return batch
+
+
 def _read_batch(
     tracks: Iterable[str | os.PathLike[str]] | Mapping[str | int, str | os.PathLike[str]],
 ) -> list[tuple[str | int, str | os.PathLike[str]]]:
@@ -71,11 +86,7 @@ def _read_batch(
     if isinstance(tracks, str | os.PathLike):
         raise TypeError(f"{expected}, not one path")
     if isinstance(tracks, Mapping):
-        batch = list(tracks.items())
-        for key, path in batch:
-            validate_key(key)
-            _check_path_type(path)
-        return batch
+        return _read_mapping(tracks)
     try:
         iterator = iter(tracks)
     except TypeError:
@@ -337,7 +348,7 @@ class Library:
             raise TypeError(f"paths must be a mapping from key to path, not {type(paths).__name__}")
         if not isinstance(keep_analysis, bool):
             raise TypeError(f"keep_analysis must be a bool, not {type(keep_analysis).__name__}")
-        batch = _read_batch(paths)
+        batch = _read_mapping(paths)
         # First each change on its own: it needs a track, and a file that could be read.
         locations: dict[str | int, Path] = {}
         file_errors: dict[str | int, OSError] = {}

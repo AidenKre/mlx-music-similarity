@@ -3,7 +3,7 @@
 import os
 from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
-from typing import TypeGuard
+from typing import TypeGuard, overload
 
 from mlx_music_similarity.errors import DuplicatePathError, LibraryError
 from mlx_music_similarity.library._reports import AddReport, SetPathsReport
@@ -56,23 +56,23 @@ def _check_path_type(path: object) -> None:
         raise TypeError(f"every path must be a str or an os.PathLike, not {type(path).__name__}")
 
 
-def _read_mapping(
-    paths: Mapping[str | int, str | os.PathLike[str]],
+def _read_mapping[K: str | int](
+    paths: Mapping[K, str | os.PathLike[str]],
 ) -> list[tuple[str | int, str | os.PathLike[str]]]:
     """Return each key of a mapping from key to path with its path, in input order.
 
     Raises:
         TypeError: If the mapping holds a key or a path of a wrong type.
     """
-    batch = list(paths.items())
+    batch: list[tuple[str | int, str | os.PathLike[str]]] = list(paths.items())
     for key, path in batch:
         validate_key(key)
         _check_path_type(path)
     return batch
 
 
-def _read_batch(
-    tracks: Iterable[str | os.PathLike[str]] | Mapping[str | int, str | os.PathLike[str]],
+def _read_batch[K: str | int](
+    tracks: Iterable[str | os.PathLike[str]] | Mapping[K, str | os.PathLike[str]],
 ) -> list[tuple[str | int, str | os.PathLike[str]]]:
     """Read a batch to its end and return the key and path of each track, in input order.
 
@@ -199,9 +199,18 @@ class Library:
         self._tracks.add(key, location)
         return key
 
-    def add_tracks(
+    # A mapping is invariant in its key type, so `Mapping[str | int, ...]` alone would turn
+    # away a `dict[int, str]`. The first overload reads a dict written in the call; the
+    # second takes a mapping whose keys are all of one allowed type.
+    @overload
+    def add_tracks(self, tracks: Mapping[str | int, str | os.PathLike[str]]) -> AddReport: ...
+    @overload
+    def add_tracks[K: str | int](self, tracks: Mapping[K, str | os.PathLike[str]]) -> AddReport: ...
+    @overload
+    def add_tracks(self, tracks: Iterable[str | os.PathLike[str]]) -> AddReport: ...
+    def add_tracks[K: str | int](
         self,
-        tracks: Iterable[str | os.PathLike[str]] | Mapping[str | int, str | os.PathLike[str]],
+        tracks: Iterable[str | os.PathLike[str]] | Mapping[K, str | os.PathLike[str]],
     ) -> AddReport:
         """Add a batch of tracks, noting each one that is turned away instead of raising.
 
@@ -307,9 +316,18 @@ class Library:
         if not keep_analysis:
             track.state = TrackState.PENDING
 
+    # Two overloads for the reason given at `add_tracks`.
+    @overload
     def set_paths(
+        self, paths: Mapping[str | int, str | os.PathLike[str]], *, keep_analysis: bool = False
+    ) -> SetPathsReport: ...
+    @overload
+    def set_paths[K: str | int](
+        self, paths: Mapping[K, str | os.PathLike[str]], *, keep_analysis: bool = False
+    ) -> SetPathsReport: ...
+    def set_paths[K: str | int](
         self,
-        paths: Mapping[str | int, str | os.PathLike[str]],
+        paths: Mapping[K, str | os.PathLike[str]],
         *,
         keep_analysis: bool = False,
     ) -> SetPathsReport:

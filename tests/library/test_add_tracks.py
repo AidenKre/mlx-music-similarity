@@ -232,3 +232,21 @@ def test_report_cannot_be_given_a_new_attribute(lib: Library) -> None:
     name = "extra"
     with pytest.raises(AttributeError):
         setattr(report, name, None)
+
+
+# The next three pass when run whatever the annotations say. What they pin is that the type
+# checker, which also goes over the tests, accepts each of these ways of writing a batch.
+
+
+def test_dict_typed_with_int_keys_is_accepted(lib: Library) -> None:
+    batch: dict[int, str] = {7: "new.flac"}
+    assert lib.add_tracks(batch).added == [7]
+
+
+def test_dict_typed_with_str_keys_and_path_values_is_accepted(lib: Library) -> None:
+    batch: dict[str, Path] = {"new": Path("new.flac")}
+    assert lib.add_tracks(batch).added == ["new"]
+
+
+def test_dict_of_str_and_int_keys_written_in_the_call_is_accepted(lib: Library) -> None:
+    assert lib.add_tracks({"new": "new.flac", 7: "other.flac"}).added == ["new", 7]

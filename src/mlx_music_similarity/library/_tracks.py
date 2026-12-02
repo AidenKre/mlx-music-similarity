@@ -84,15 +84,26 @@ class TrackTable:
             DuplicateKeyError: If a track here has this key.
             DuplicatePathError: If a track with another key has this path.
         """
-        if key in self._by_key:
-            raise DuplicateKeyError(f"the key {key!r} is already in the library")
-        if path in self._by_path:
-            holder = self._by_path[path].key
-            raise DuplicatePathError(f"{path} is already in the library, under the key {holder!r}")
+        self.check_free(key, path)
         track = Track(key, path)
         self._by_key[key] = track
         self._by_path[path] = track
         return track
+
+    def check_free(self, key: str | int, path: Path) -> None:
+        """Check that a track with this key and this normalised path could be added.
+
+        Raises:
+            DuplicateKeyError: If a track here has this key.
+            DuplicatePathError: If a track with another key has this path.
+        """
+        if key in self._by_key:
+            raise DuplicateKeyError(f"the key {key!r} is already in the library")
+        holder = self._by_path.get(path)
+        if holder is not None:
+            raise DuplicatePathError(
+                f"{path} is already in the library, under the key {holder.key!r}"
+            )
 
     def by_key(self, key: str | int) -> Track:
         """Return the track with this key.

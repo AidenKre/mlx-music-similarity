@@ -3,7 +3,6 @@
 import os
 from pathlib import Path
 
-from mlx_music_similarity.errors import DuplicateKeyError, DuplicatePathError
 from mlx_music_similarity.library._tracks import (
     TrackTable,
     default_key,
@@ -56,13 +55,7 @@ class Library:
         if key is None:
             key = default_key(path)
         # Nothing is stored until every check has passed, so a failure needs no undoing.
-        if self._has_key(key):
-            raise DuplicateKeyError(f"the key {key!r} is already in the library")
-        holder = self._tracks.by_path(location)
-        if holder is not None:
-            raise DuplicatePathError(
-                f"{location} is already in the library, under the key {holder.key!r}"
-            )
+        self._tracks.check_free(key, location)
         if not location.exists():
             raise FileNotFoundError(f"there is no file at {location}")
         if location.is_dir():
@@ -71,11 +64,3 @@ class Library:
             raise PermissionError(f"{location} cannot be read by the current user")
         self._tracks.add(key, location)
         return key
-
-    def _has_key(self, key: str | int) -> bool:
-        """Say whether a track in the library has this key."""
-        try:
-            self._tracks.by_key(key)
-        except KeyError:
-            return False
-        return True

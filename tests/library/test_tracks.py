@@ -1,11 +1,20 @@
-"""Track bookkeeping: which keys and paths are accepted, and the form a path is stored in."""
+"""Track bookkeeping: the keys and paths that are accepted, and the table that holds the tracks."""
 
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from mlx_music_similarity.library._tracks import default_key, normalise_path, validate_key
+from mlx_music_similarity.errors import DuplicateKeyError, DuplicatePathError
+from mlx_music_similarity.library._tracks import (
+    TrackState,
+    TrackTable,
+    default_key,
+    normalise_path,
+    validate_key,
+)
+
+MUSIC = Path("/music")
 
 
 class Location:
@@ -101,3 +110,125 @@ def test_default_key_is_the_path_text_as_passed(path: str) -> None:
 
 def test_default_key_of_a_path_object_is_its_text() -> None:
     assert default_key(Path("albums/../a.mp3")) == "albums/../a.mp3"
+
+
+def test_tracks_are_listed_in_the_order_they_were_added() -> None:
+    table = TrackTable()
+    for key in ["b", "a", "c"]:
+        table.add(key, MUSIC / f"{key}.mp3")
+    assert [track.key for track in table] == ["b", "a", "c"]
+
+
+def test_track_is_found_by_its_key() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    added = table.add("b", MUSIC / "b.mp3")
+    found = table.by_key("b")
+    assert found is added
+    assert (found.key, found.path) == ("b", MUSIC / "b.mp3")
+
+
+def test_str_and_int_keys_with_the_same_digits_are_different_tracks() -> None:
+    table = TrackTable()
+    table.add("44", MUSIC / "text.mp3")
+    table.add(44, MUSIC / "number.mp3")
+    assert table.by_key("44").path == MUSIC / "text.mp3"
+    assert table.by_key(44).path == MUSIC / "number.mp3"
+
+
+def test_looking_up_an_absent_key_raises_key_error() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    with pytest.raises(KeyError):
+        table.by_key("b")
+
+
+def test_track_is_found_by_its_normalised_path(tmp_path: Path) -> None:
+    table = TrackTable()
+    table.add("a", normalise_path(tmp_path / "a.mp3"))
+    added = table.add("b", normalise_path(tmp_path / "albums" / ".." / "b.mp3"))
+    assert table.by_path(normalise_path(tmp_path / "b.mp3")) is added
+
+
+def test_looking_up_an_absent_path_finds_nothing() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    assert table.by_path(MUSIC / "b.mp3") is None
+
+
+def test_adding_an_existing_key_is_a_duplicate_key() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    with pytest.raises(DuplicateKeyError):
+        table.add("a", MUSIC / "b.mp3")
+
+
+def test_adding_an_existing_path_under_another_key_is_a_duplicate_path(tmp_path: Path) -> None:
+    table = TrackTable()
+    table.add("a", normalise_path(tmp_path / "a.mp3"))
+    with pytest.raises(DuplicatePathError):
+        table.add("b", normalise_path(tmp_path / "albums" / ".." / "a.mp3"))
+
+
+def test_adding_the_same_key_and_path_again_is_a_duplicate_key() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    with pytest.raises(DuplicateKeyError):
+        table.add("a", MUSIC / "a.mp3")
+
+
+def test_rejected_duplicate_leaves_the_table_unchanged() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    with pytest.raises(DuplicatePathError):
+        table.add("b", MUSIC / "a.mp3")
+    with pytest.raises(DuplicateKeyError):
+        table.add("a", MUSIC / "c.mp3")
+    assert [(track.key, track.path) for track in table] == [("a", MUSIC / "a.mp3")]
+    assert table.by_path(MUSIC / "c.mp3") is None
+    with pytest.raises(KeyError):
+        table.by_key("b")
+
+
+def test_new_track_is_pending() -> None:
+    table = TrackTable()
+    assert table.add("a", MUSIC / "a.mp3").state is TrackState.PENDING
+
+
+def test_state_set_on_a_track_is_kept_by_the_table() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3").state = TrackState.ANALYSED
+    table.add("b", MUSIC / "b.mp3")
+    assert [track.state for track in table] == [TrackState.ANALYSED, TrackState.PENDING]
+
+
+def test_removed_track_is_no_longer_listed() -> None:
+    table = TrackTable()
+    for key in ["b", "a", "c"]:
+        table.add(key, MUSIC / f"{key}.mp3")
+    table.remove("a")
+    assert [track.key for track in table] == ["b", "c"]
+
+
+def test_removing_a_track_frees_its_key() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    table.remove("a")
+    table.add("a", MUSIC / "b.mp3")
+    assert table.by_key("a").path == MUSIC / "b.mp3"
+
+
+def test_removing_a_track_frees_its_path() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    table.remove("a")
+    assert table.by_path(MUSIC / "a.mp3") is None
+    added = table.add("b", MUSIC / "a.mp3")
+    assert table.by_path(MUSIC / "a.mp3") is added
+
+
+def test_removing_an_absent_key_raises_key_error() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    with pytest.raises(KeyError):
+        table.remove("b")

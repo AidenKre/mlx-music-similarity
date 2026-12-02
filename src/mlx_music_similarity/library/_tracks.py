@@ -1,7 +1,12 @@
-"""Checks on the key and the path that identify a track."""
+"""The tracks of a library: checks on the key and path of a track, and the table that holds them."""
 
 import os
+from collections.abc import Iterator
+from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
+
+from mlx_music_similarity.errors import DuplicateKeyError, DuplicatePathError
 
 
 def validate_key(key: object) -> None:
@@ -28,3 +33,84 @@ def normalise_path(path: str | os.PathLike[str]) -> Path:
 def default_key(path: str | os.PathLike[str]) -> str:
     """Return the key of a track that is added without one: the text of `path`, unchanged."""
     return str(path)
+
+
+class TrackState(Enum):
+    """Whether a track has been analysed yet."""
+
+    PENDING = "pending"
+    ANALYSED = "analysed"
+
+
+@dataclass(slots=True)
+class Track:
+    """One track of a library: its key, the path stored for it, and its state.
+
+    The table finds a track through its key and its path, so neither is to be reassigned
+    here. The state may be.
+    """
+
+    key: str | int
+    path: Path
+    state: TrackState = TrackState.PENDING
+
+
+class TrackTable:
+    """The tracks of a library, in the order they were added.
+
+    No two tracks share a key or a path. Adding, looking up and removing a track each take
+    time that does not grow with the number of tracks. Keys and paths are taken as given:
+    the caller has already checked the key and normalised the path.
+    """
+
+    def __init__(self) -> None:
+        """Start with no tracks."""
+        # A dict keeps insertion order, so the key index is also the order of the tracks.
+        self._by_key: dict[str | int, Track] = {}
+        self._by_path: dict[Path, Track] = {}
+
+    def __iter__(self) -> Iterator[Track]:
+        """Go through the tracks, first added first."""
+        return iter(self._by_key.values())
+
+    def add(self, key: str | int, path: Path) -> Track:
+        """Add a pending track after the ones already here, and return it.
+
+        Args:
+            key: The key of the new track.
+            path: Its path, already normalised.
+
+        Raises:
+            DuplicateKeyError: If a track here has this key.
+            DuplicatePathError: If a track with another key has this path.
+        """
+        if key in self._by_key:
+            raise DuplicateKeyError(f"the key {key!r} is already in the library")
+        if path in self._by_path:
+            holder = self._by_path[path].key
+            raise DuplicatePathError(f"{path} is already in the library, under the key {holder!r}")
+        track = Track(key, path)
+        self._by_key[key] = track
+        self._by_path[path] = track
+        return track
+
+    def by_key(self, key: str | int) -> Track:
+        """Return the track with this key.
+
+        Raises:
+            KeyError: If no track here has this key.
+        """
+        return self._by_key[key]
+
+    def by_path(self, path: Path) -> Track | None:
+        """Return the track with this normalised path, or `None` if there is none."""
+        return self._by_path.get(path)
+
+    def remove(self, key: str | int) -> None:
+        """Take the track with this key out, so that its key and its path can be used again.
+
+        Raises:
+            KeyError: If no track here has this key.
+        """
+        track = self._by_key.pop(key)
+        del self._by_path[track.path]

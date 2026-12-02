@@ -333,10 +333,14 @@ class Library:
 
         Returns:
             A report of the keys whose change was made and of the changes that failed. A
-            key that no track has fails with a `KeyError`. A path that would belong to
-            another track fails with a `DuplicatePathError`, also when there is no usable
-            file at it. Any other path fails with the `FileNotFoundError`,
-            `IsADirectoryError` or `PermissionError` that `set_path` raises for it.
+            key that no track has fails with a `KeyError`. A change whose path would
+            belong to another track even if every file named in `paths` could be read
+            fails with a `DuplicatePathError`. Of the rest, a change with no usable file
+            at its path fails with the `FileNotFoundError`, `IsADirectoryError` or
+            `PermissionError` that `set_path` raises for it, and a change that only fails
+            because such a one leaves its track in the way fails with a
+            `DuplicatePathError`. So when two tracks are to swap paths and one of the
+            files is missing, the missing file is reported.
 
         Raises:
             TypeError: If `paths` is not a mapping, or has a key that is not a `str` or an
@@ -359,8 +363,12 @@ class Library:
                     _check_file(locations[key])
                 except OSError as error:
                     file_errors[key] = error
-        usable = {key: path for key, path in locations.items() if key not in file_errors}
-        # Then the changes together. Nothing has been changed up to here.
+        # Then the changes together, first as if every file could be read. As in
+        # `set_path`, a path that another track would have comes before the file.
+        fitting = _changes_that_fit(self._tracks, locations)
+        # A change with an unusable file is not made, so its track stays and may be in
+        # the way of others that fitted. Nothing has been changed up to here.
+        usable = {key: path for key, path in fitting.items() if key not in file_errors}
         changes = _changes_that_fit(self._tracks, usable)
         self._tracks.set_paths(changes)
         if not keep_analysis:
@@ -370,14 +378,15 @@ class Library:
         for key, _ in batch:
             if key not in locations:
                 failed[key] = KeyError(key)
+            elif key in fitting and key in file_errors:
+                failed[key] = file_errors[key]
             elif key not in changes:
-                # As in `set_path`, another track having the path comes before the file. A
-                # change whose file is usable was left out only because of such a track.
                 try:
                     self._tracks.check_path_change(key, locations[key])
                 except DuplicatePathError as error:
                     failed[key] = error
                 else:
+                    # It lost its path to an earlier change that then had no usable file.
                     failed[key] = file_errors[key]
         return SetPathsReport(list(changes), failed)
 

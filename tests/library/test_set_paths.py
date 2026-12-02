@@ -429,6 +429,54 @@ def test_round_of_three_fails_whole_when_the_file_of_one_of_them_is_missing(lib:
     assert (report.updated, list(report.failed), tracks(lib)) == ([], ["a", "b", "c"], before)
 
 
+def test_swap_with_a_missing_file_reports_the_missing_file(lib: Library) -> None:
+    Path("a.flac").unlink()
+    report = lib.set_paths({"a": "b.flac", "b": "a.flac"})
+    assert kinds(report) == {"a": DuplicatePathError, "b": FileNotFoundError}
+
+
+def test_round_of_three_with_a_missing_file_reports_the_missing_file(lib: Library) -> None:
+    Path("a.flac").unlink()
+    report = lib.set_paths({"a": "b.flac", "b": "c.flac", "c": "a.flac"})
+    assert kinds(report) == {
+        "a": DuplicatePathError,
+        "b": DuplicatePathError,
+        "c": FileNotFoundError,
+    }
+
+
+def test_round_of_three_with_two_missing_files_reports_both(lib: Library) -> None:
+    Path("b.flac").unlink()
+    Path("c.flac").unlink()
+    report = lib.set_paths({"a": "b.flac", "b": "c.flac", "c": "a.flac"})
+    assert kinds(report) == {
+        "a": FileNotFoundError,
+        "b": FileNotFoundError,
+        "c": DuplicatePathError,
+    }
+
+
+def test_swap_of_unreadable_files_reports_each_as_unreadable(
+    lib: Library, make_every_file_unreadable: Callable[[], None]
+) -> None:
+    make_every_file_unreadable()
+    report = lib.set_paths({"a": "b.flac", "b": "a.flac"})
+    assert kinds(report) == {"a": PermissionError, "b": PermissionError}
+
+
+def test_missing_file_at_a_path_whose_track_cannot_move_away_is_a_duplicate_path(
+    lib: Library,
+) -> None:
+    Path("b.flac").unlink()
+    report = lib.set_paths({"a": "b.flac", "b": "d.flac"})
+    assert kinds(report) == {"a": DuplicatePathError, "b": DuplicatePathError}
+
+
+def test_two_updates_aiming_at_one_missing_file_both_report_it(lib: Library) -> None:
+    report = lib.set_paths({"a": "missing.flac", "b": "missing.flac"})
+    assert kinds(report) == {"a": FileNotFoundError, "b": FileNotFoundError}
+
+
 def test_update_aiming_at_the_path_of_the_loser_of_a_collision_fails(lib: Library) -> None:
     report = lib.set_paths({"a": "free.flac", "b": "free.flac", "c": "b.flac"})
     assert (report.updated, kinds(report)) == (

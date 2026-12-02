@@ -27,20 +27,20 @@ MAY_USE: dict[str, frozenset[str]] = {
 EVERY_FOLDER = ["library", "index", "audio", "pipeline", "methods", "nn", "assets", "cli"]
 
 
-def forbidden_imports(source: str, folder: str) -> list[str]:
+def forbidden_imports(source: str, path: str) -> list[str]:
     """Return the full names imported by `source` that the rules forbid.
 
-    `folder` is the folder holding the source file, as a path relative to the package:
-    `nn`, `methods/tagger`, or `.` for the top of the package.
+    `path` is the source file's path relative to the package: `nn/_layers.py`,
+    `methods/tagger/_method.py`, or `errors.py` for a module at the top of the package.
     """
-    location = PurePosixPath(folder).parts
-    if not location or location[0] not in MAY_USE:
+    folder = PurePosixPath(path).parent.parts
+    if not folder or folder[0] not in MAY_USE:
         return []
-    own = location[0]
+    own = folder[0]
     forbidden = MAY_USE.keys() - MAY_USE[own] - {own}
     return [
         ".".join(name)
-        for name in _imported_names(ast.parse(source), (PACKAGE, *location))
+        for name in _imported_names(ast.parse(source), (PACKAGE, *folder))
         if len(name) > 1 and name[0] == PACKAGE and name[1] in forbidden
     ]
 
@@ -77,77 +77,83 @@ def _imported_names(tree: ast.AST, package: tuple[str, ...]) -> Iterator[tuple[s
 )
 def test_allowed_direction_passes(folder: str, used: str) -> None:
     source = f"from mlx_music_similarity.{used} import thing\n"
-    assert forbidden_imports(source, folder) == []
+    assert forbidden_imports(source, f"{folder}/_module.py") == []
 
 
 def test_nn_importing_library_fails() -> None:
     source = "from mlx_music_similarity.library import Library\n"
-    assert forbidden_imports(source, "nn") == ["mlx_music_similarity.library.Library"]
+    assert forbidden_imports(source, "nn/_module.py") == ["mlx_music_similarity.library.Library"]
 
 
 def test_methods_importing_pipeline_fails() -> None:
     source = "from mlx_music_similarity.pipeline import analyse\n"
-    assert forbidden_imports(source, "methods") == ["mlx_music_similarity.pipeline.analyse"]
+    assert forbidden_imports(source, "methods/_module.py") == [
+        "mlx_music_similarity.pipeline.analyse"
+    ]
 
 
 def test_index_importing_audio_fails() -> None:
     source = "from mlx_music_similarity.audio import decode\n"
-    assert forbidden_imports(source, "index") == ["mlx_music_similarity.audio.decode"]
+    assert forbidden_imports(source, "index/_module.py") == ["mlx_music_similarity.audio.decode"]
 
 
 def test_importing_a_folder_missing_from_the_importers_list_fails() -> None:
     source = "from mlx_music_similarity.audio import decode\n"
-    assert forbidden_imports(source, "library") == ["mlx_music_similarity.audio.decode"]
+    assert forbidden_imports(source, "library/_module.py") == ["mlx_music_similarity.audio.decode"]
 
 
 def test_import_statement_is_checked() -> None:
     source = "import mlx_music_similarity.library.tracks\n"
-    assert forbidden_imports(source, "nn") == ["mlx_music_similarity.library.tracks"]
+    assert forbidden_imports(source, "nn/_module.py") == ["mlx_music_similarity.library.tracks"]
 
 
 def test_import_of_a_folder_from_the_package_is_checked() -> None:
     source = "from mlx_music_similarity import library\n"
-    assert forbidden_imports(source, "nn") == ["mlx_music_similarity.library"]
+    assert forbidden_imports(source, "nn/_module.py") == ["mlx_music_similarity.library"]
 
 
 def test_import_from_a_module_inside_a_folder_is_checked() -> None:
     source = "from mlx_music_similarity.library.tracks import Track\n"
-    assert forbidden_imports(source, "nn") == ["mlx_music_similarity.library.tracks.Track"]
+    assert forbidden_imports(source, "nn/_module.py") == [
+        "mlx_music_similarity.library.tracks.Track"
+    ]
 
 
 def test_relative_import_from_a_folder_is_checked() -> None:
     source = "from ..library import Library\n"
-    assert forbidden_imports(source, "nn") == ["mlx_music_similarity.library.Library"]
+    assert forbidden_imports(source, "nn/_module.py") == ["mlx_music_similarity.library.Library"]
 
 
 def test_relative_import_of_a_folder_is_checked() -> None:
     source = "from .. import library\n"
-    assert forbidden_imports(source, "nn") == ["mlx_music_similarity.library"]
+    assert forbidden_imports(source, "nn/_module.py") == ["mlx_music_similarity.library"]
 
 
 def test_relative_import_is_resolved_from_a_nested_folder() -> None:
     source = "from ...pipeline import analyse\n"
-    assert forbidden_imports(source, "methods/tagger") == ["mlx_music_similarity.pipeline.analyse"]
+    assert forbidden_imports(source, "methods/tagger/_module.py") == [
+        "mlx_music_similarity.pipeline.analyse"
+    ]
 
 
 def test_relative_import_of_a_sibling_inside_the_same_folder_passes() -> None:
     source = "from ..pipeline import analyse\n"
-    assert forbidden_imports(source, "methods/tagger") == []
+    assert forbidden_imports(source, "methods/tagger/_module.py") == []
 
 
 def test_relative_import_above_the_package_is_ignored() -> None:
     source = "from ....library import Library\n"
-    assert forbidden_imports(source, "nn") == []
+    assert forbidden_imports(source, "nn/_module.py") == []
 
 
 def test_import_inside_a_function_is_checked() -> None:
     source = "def load() -> None:\n    from ..library import Library\n"
-    assert forbidden_imports(source, "nn") == ["mlx_music_similarity.library.Library"]
+    assert forbidden_imports(source, "nn/_module.py") == ["mlx_music_similarity.library.Library"]
 
 
 def test_every_forbidden_import_in_a_file_is_returned() -> None:
     source = "from ..library import Library\nfrom ..audio import decode\n"
-    assert forbidden_imports(source, "nn") == [
+    assert forbidden_imports(source, "nn/_module.py") == [
         "mlx_music_similarity.library.Library",
         "mlx_music_similarity.audio.decode",
     ]
@@ -155,47 +161,42 @@ def test_every_forbidden_import_in_a_file_is_returned() -> None:
 
 def test_import_within_the_same_folder_passes() -> None:
     source = "from mlx_music_similarity.nn.layers import Dense\nfrom .layers import Conv\n"
-    assert forbidden_imports(source, "nn") == []
+    assert forbidden_imports(source, "nn/_module.py") == []
 
 
 def test_imports_from_outside_the_package_pass() -> None:
     source = "import os\nfrom pathlib import Path\nimport mlx.nn\nfrom mlx import nn\n"
-    assert forbidden_imports(source, "audio") == []
+    assert forbidden_imports(source, "audio/_module.py") == []
 
 
 @pytest.mark.parametrize("folder", EVERY_FOLDER)
 def test_errors_may_be_imported_from_anywhere(folder: str) -> None:
     source = "from mlx_music_similarity.errors import Problem\nfrom .. import errors\n"
-    assert forbidden_imports(source, folder) == []
+    assert forbidden_imports(source, f"{folder}/_module.py") == []
 
 
 @pytest.mark.parametrize("folder", EVERY_FOLDER)
 def test_mlx_module_may_be_imported_from_anywhere(folder: str) -> None:
     source = "from mlx_music_similarity._mlx import mx\nfrom .. import _mlx\n"
-    assert forbidden_imports(source, folder) == []
+    assert forbidden_imports(source, f"{folder}/_module.py") == []
 
 
 def test_folder_the_rules_do_not_name_is_not_restricted() -> None:
     source = "from mlx_music_similarity.library import Library\n"
-    assert forbidden_imports(source, "cli") == []
+    assert forbidden_imports(source, "cli/_module.py") == []
 
 
 def test_module_at_the_top_of_the_package_is_not_restricted() -> None:
     source = "from mlx_music_similarity.library import Library\n"
-    assert forbidden_imports(source, ".") == []
+    assert forbidden_imports(source, "__init__.py") == []
 
 
 def test_package_follows_the_import_rules() -> None:
     sources = sorted(PACKAGE_DIR.rglob("*.py"))
     assert sources, f"no source files found under {PACKAGE_DIR}"
-    violations = {
-        path.relative_to(PACKAGE_DIR).as_posix(): forbidden
-        for path in sources
-        if (
-            forbidden := forbidden_imports(
-                path.read_text(encoding="utf-8"),
-                path.parent.relative_to(PACKAGE_DIR).as_posix(),
-            )
-        )
-    }
+    violations = {}
+    for source in sources:
+        path = source.relative_to(PACKAGE_DIR).as_posix()
+        if forbidden := forbidden_imports(source.read_text(encoding="utf-8"), path):
+            violations[path] = forbidden
     assert violations == {}

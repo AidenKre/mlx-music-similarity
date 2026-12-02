@@ -8,6 +8,7 @@ from typing import TypeGuard
 from mlx_music_similarity.errors import LibraryError
 from mlx_music_similarity.library._reports import AddReport
 from mlx_music_similarity.library._tracks import (
+    TrackState,
     TrackTable,
     default_key,
     normalise_path,
@@ -175,6 +176,18 @@ class Library:
             else:
                 added.append(key)
         return AddReport(added, failed)
+
+    def pending(self) -> dict[str | int, Path]:
+        """List the tracks that are still to be analysed, in the order they were added.
+
+        Returns:
+            The stored path of each such track, under its key. The dict is built afresh on
+            every call and belongs to the caller: the library is not touched by what is
+            done to it, and it does not follow later changes to the library.
+        """
+        return {
+            track.key: track.path for track in self._tracks if track.state is TrackState.PENDING
+        }
 
     def get_path(self, key: str | int) -> Path:
         """Return the path stored for a track: absolute, with symlinks followed.

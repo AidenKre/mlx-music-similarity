@@ -55,6 +55,11 @@ class Track:
     state: TrackState = TrackState.PENDING
 
 
+def _path_taken(path: Path, holder: Track) -> DuplicatePathError:
+    """Build the error for a path that the track `holder` already has."""
+    return DuplicatePathError(f"{path} is already in the library, under the key {holder.key!r}")
+
+
 class TrackTable:
     """The tracks of a library, in the order they were added.
 
@@ -109,9 +114,7 @@ class TrackTable:
             raise DuplicateKeyError(f"the key {key!r} is already in the library")
         holder = self._by_path.get(path)
         if holder is not None:
-            raise DuplicatePathError(
-                f"{path} is already in the library, under the key {holder.key!r}"
-            )
+            raise _path_taken(path, holder)
 
     def by_key(self, key: str | int) -> Track:
         """Return the track with this key.
@@ -156,9 +159,7 @@ class TrackTable:
         track = self._by_key[key]
         holder = self._by_path.get(path)
         if holder is not None and holder is not track:
-            raise DuplicatePathError(
-                f"{path} is already in the library, under the key {holder.key!r}"
-            )
+            raise _path_taken(path, holder)
 
     def set_paths(self, paths: Mapping[str | int, Path]) -> None:
         """Give several tracks other paths in one step, so that a path can pass between them.
@@ -184,9 +185,7 @@ class TrackTable:
         for key, path in paths.items():
             holder = self._by_path.get(path)
             if holder is not None and holder.key not in paths:
-                raise DuplicatePathError(
-                    f"{path} is already in the library, under the key {holder.key!r}"
-                )
+                raise _path_taken(path, holder)
             # A holder named in `paths` is this track or leaves, unless two tracks aim here.
             taker = takers.setdefault(path, key)
             if taker != key:

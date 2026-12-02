@@ -208,6 +208,8 @@ class Library:
         The tracks are taken in the order given, and each is handled as `add_track` would
         handle it. One that fails does not stop the others from being added. A key or a
         file that comes twice in one batch is added the first time and turned away after.
+        The report holds one error for a key: when tracks fail under the same key more
+        than once, it is the error of the last of them.
 
         The whole of `tracks` is read, and the type of every key and path in it checked,
         before the first track is added.

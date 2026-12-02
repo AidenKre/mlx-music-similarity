@@ -150,6 +150,24 @@ def test_valid_tracks_are_in_the_library_when_others_fail(lib: Library) -> None:
     ]
 
 
+class Titled:
+    """A path-like whose text, and so its default key, is the same whatever file it leads to."""
+
+    def __init__(self, file: str) -> None:
+        self._file = file
+
+    def __fspath__(self) -> str:
+        return self._file
+
+    def __str__(self) -> str:
+        return "titled"
+
+
+def test_key_that_fails_twice_in_a_batch_keeps_the_later_error(lib: Library) -> None:
+    report = lib.add_tracks([Titled("missing.flac"), Titled("albums")])
+    assert kinds(report) == {"titled": IsADirectoryError}
+
+
 def test_key_repeated_in_a_batch_is_added_once_then_fails_as_duplicate_key(lib: Library) -> None:
     report = lib.add_tracks(["new.flac", "new.flac"])
     assert (report.added, kinds(report)) == (["new.flac"], {"new.flac": DuplicateKeyError})

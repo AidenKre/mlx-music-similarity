@@ -377,8 +377,12 @@ def test_another_spelling_of_the_path_of_a_track_that_is_not_moved_fails(lib: Li
     assert kinds(report) == {"a": DuplicatePathError}
 
 
-def test_update_aiming_at_the_path_of_a_track_set_to_its_own_path_fails(lib: Library) -> None:
-    report = lib.set_paths({"a": "b.flac", "b": "b.flac"})
+@pytest.mark.parametrize("order", [["a", "b"], ["b", "a"]], ids=["given first", "given last"])
+def test_update_aiming_at_the_path_of_a_track_set_to_its_own_path_fails(
+    lib: Library, order: list[str]
+) -> None:
+    wanted = {"a": "b.flac", "b": "b.flac"}
+    report = lib.set_paths({key: wanted[key] for key in order})
     assert (report.updated, kinds(report)) == (["b"], {"a": DuplicatePathError})
 
 

@@ -190,6 +190,47 @@ def test_unreadable_file_fails_with_permission_error(
     assert (report.updated, kinds(report)) == ([], {"a": PermissionError})
 
 
+UNRESOLVABLE = pytest.mark.parametrize(
+    "path", ["loop.flac", "null\0.flac"], ids=["symlink loop", "null character"]
+)
+
+
+@UNRESOLVABLE
+def test_path_that_cannot_be_resolved_fails_and_the_updates_around_it_are_applied(
+    lib: Library, path: str
+) -> None:
+    Path("loop.flac").symlink_to("loop.flac")
+    report = lib.set_paths({"a": "free.flac", "b": path, "c": "spare.flac"})
+    assert (report.updated, list(report.failed)) == (["a", "c"], ["b"])
+    assert isinstance(report.failed["b"], OSError)
+
+
+@UNRESOLVABLE
+def test_path_that_cannot_be_resolved_leaves_an_analysed_track_as_it_was(
+    lib: Library, path: str
+) -> None:
+    Path("loop.flac").symlink_to("loop.flac")
+    before = tracks(lib)
+    lib.set_paths({"b": path})
+    assert tracks(lib) == before
+
+
+@UNRESOLVABLE
+def test_update_aiming_at_the_path_of_a_track_whose_new_path_cannot_be_resolved_fails_too(
+    lib: Library, path: str
+) -> None:
+    Path("loop.flac").symlink_to("loop.flac")
+    report = lib.set_paths({"a": "b.flac", "b": path})
+    assert (report.updated, kinds(report)["a"]) == ([], DuplicatePathError)
+    assert isinstance(report.failed["b"], OSError)
+
+
+def test_file_whose_name_starts_with_a_tilde_is_taken_by_its_bare_name(lib: Library) -> None:
+    Path("~b.flac").touch()
+    report = lib.set_paths({"a": "~b.flac"})
+    assert (report.updated, files(lib)["a"]) == (["a"], "~b.flac")
+
+
 def test_failed_error_has_the_message_set_path_gives(lib: Library) -> None:
     with pytest.raises(FileNotFoundError) as raised:
         lib.set_path("a", "missing.flac")
@@ -533,6 +574,13 @@ def test_update_whose_file_is_missing_does_not_keep_a_later_one_from_another_pat
     assert (report.updated, kinds(report)) == (["c"], {"a": FileNotFoundError})
 
 
+class BytesLocation:
+    """A path-like object that gives its path as bytes."""
+
+    def __fspath__(self) -> bytes:
+        return b"spare.flac"
+
+
 # Each wrong item comes after an update that could be applied, so that an early stop would show.
 MALFORMED = [
     pytest.param([("a", "free.flac")], id="list of pairs"),
@@ -542,6 +590,9 @@ MALFORMED = [
     pytest.param({"a": "free.flac", "c": 7}, id="int path"),
     pytest.param({"a": "free.flac", "c": None}, id="None path"),
     pytest.param({"a": "free.flac", "c": b"spare.flac"}, id="bytes path"),
+    pytest.param(
+        {"a": "free.flac", "absent": BytesLocation()}, id="path-like that gives bytes, unknown key"
+    ),
     pytest.param({"a": "free.flac", 1.5: "spare.flac"}, id="float key"),
     pytest.param({"a": "free.flac", True: "spare.flac"}, id="bool key"),
     pytest.param({"a": "free.flac", None: "spare.flac"}, id="None key"),

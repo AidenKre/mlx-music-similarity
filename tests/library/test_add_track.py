@@ -48,6 +48,14 @@ def test_returns_the_text_of_a_path_object_when_no_key_is_given(lib: Library) ->
     assert lib.add_track(Path("new.flac")) == "new.flac"
 
 
+def test_file_whose_name_starts_with_a_tilde_is_added_by_its_bare_name(
+    lib: Library, tmp_path: Path
+) -> None:
+    Path("~b.flac").touch()
+    key = lib.add_track("~b.flac")
+    assert (key, lib.get_path(key)) == ("~b.flac", tmp_path.resolve() / "~b.flac")
+
+
 @pytest.mark.parametrize("key", [True, 1.5, b"song"], ids=["bool", "float", "bytes"])
 def test_key_of_a_wrong_type_raises_type_error(lib: Library, key: Any) -> None:
     with pytest.raises(TypeError):
@@ -85,6 +93,15 @@ def test_another_spelling_of_a_path_in_the_library_raises_duplicate_path(lib: Li
 def test_missing_file_raises_file_not_found(lib: Library) -> None:
     with pytest.raises(FileNotFoundError):
         lib.add_track("missing.flac", key="new")
+
+
+@pytest.mark.parametrize(
+    "path", ["loop.flac", "null\0.flac"], ids=["symlink loop", "null character"]
+)
+def test_path_that_cannot_be_resolved_raises_os_error(lib: Library, path: str) -> None:
+    Path("loop.flac").symlink_to("loop.flac")
+    with pytest.raises(OSError):
+        lib.add_track(path, key="new")
 
 
 def test_directory_raises_is_a_directory(lib: Library) -> None:

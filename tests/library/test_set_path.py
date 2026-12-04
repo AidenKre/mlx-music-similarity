@@ -57,6 +57,14 @@ def test_new_path_may_be_a_path_object(lib: Library, tmp_path: Path) -> None:
     assert lib.get_path(1) == tmp_path.resolve() / "new.flac"
 
 
+def test_file_whose_name_starts_with_a_tilde_is_taken_by_its_bare_name(
+    lib: Library, tmp_path: Path
+) -> None:
+    Path("~b.flac").touch()
+    lib.set_path(1, "~b.flac")
+    assert lib.get_path(1) == tmp_path.resolve() / "~b.flac"
+
+
 def test_track_keeps_its_position_among_the_others(lib: Library) -> None:
     lib.set_path(1, "new.flac")
     assert list(lib) == ["zebra", 1, "apple"]
@@ -168,6 +176,15 @@ def test_missing_file_raises_file_not_found(lib: Library) -> None:
         lib.set_path(1, "missing.flac")
 
 
+@pytest.mark.parametrize(
+    "path", ["loop.flac", "null\0.flac"], ids=["symlink loop", "null character"]
+)
+def test_path_that_cannot_be_resolved_raises_os_error(lib: Library, path: str) -> None:
+    Path("loop.flac").symlink_to("loop.flac")
+    with pytest.raises(OSError):
+        lib.set_path(1, path)
+
+
 def test_directory_raises_is_a_directory(lib: Library) -> None:
     with pytest.raises(IsADirectoryError):
         lib.set_path(1, "albums")
@@ -191,6 +208,25 @@ def test_wrong_type_is_reported_before_unknown_key(
 ) -> None:
     with pytest.raises(TypeError):
         lib.set_path(key, path, keep_analysis=keep_analysis)
+
+
+def test_wrong_keep_analysis_type_is_reported_before_a_path_that_cannot_be_resolved(
+    lib: Library,
+) -> None:
+    keep_analysis: Any = "yes"
+    with pytest.raises(TypeError):
+        lib.set_path(1, "null\0.flac", keep_analysis=keep_analysis)
+
+
+@pytest.mark.parametrize(
+    "path", ["loop.flac", "null\0.flac"], ids=["symlink loop", "null character"]
+)
+def test_unknown_key_is_reported_before_a_path_that_cannot_be_resolved(
+    lib: Library, path: str
+) -> None:
+    Path("loop.flac").symlink_to("loop.flac")
+    with pytest.raises(KeyError):
+        lib.set_path("absent", path)
 
 
 def test_unknown_key_is_reported_before_duplicate_path(lib: Library) -> None:

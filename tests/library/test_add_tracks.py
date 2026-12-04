@@ -136,6 +136,24 @@ def test_failed_error_has_the_message_add_track_gives(lib: Library) -> None:
     assert str(report.failed["new"]) == str(raised.value)
 
 
+@pytest.mark.parametrize(
+    "path", ["loop.flac", "null\0.flac"], ids=["symlink loop", "null character"]
+)
+def test_path_that_cannot_be_resolved_fails_and_the_tracks_around_it_are_added(
+    lib: Library, path: str
+) -> None:
+    Path("loop.flac").symlink_to("loop.flac")
+    report = lib.add_tracks(["new.flac", path, "other.flac"])
+    assert (report.added, list(report.failed)) == (["new.flac", "other.flac"], [path])
+    assert isinstance(report.failed[path], OSError)
+
+
+def test_file_whose_name_starts_with_a_tilde_is_added_by_its_bare_name(lib: Library) -> None:
+    Path("~b.flac").touch()
+    report = lib.add_tracks(["new.flac", "~b.flac", "other.flac"])
+    assert (report.added, report.failed) == (["new.flac", "~b.flac", "other.flac"], {})
+
+
 def test_added_lists_the_valid_tracks_when_others_fail(lib: Library) -> None:
     report = lib.add_tracks(["missing.flac", "new.flac", "albums", "other.flac"])
     assert report.added == ["new.flac", "other.flac"]
@@ -178,6 +196,13 @@ def test_path_repeated_in_a_batch_is_added_once_then_fails_as_duplicate_path(lib
     assert (report.added, kinds(report)) == (["first"], {"second": DuplicatePathError})
 
 
+class BytesLocation:
+    """A path-like object that gives its path as bytes."""
+
+    def __fspath__(self) -> bytes:
+        return b"other.flac"
+
+
 # Each wrong item comes after one that could be added, so that an early stop would show.
 MALFORMED = [
     pytest.param("new.flac", id="bare str"),
@@ -185,6 +210,10 @@ MALFORMED = [
     pytest.param(7, id="not iterable"),
     pytest.param(["new.flac", 7], id="path of a wrong type"),
     pytest.param({"new": "new.flac", "other": 7}, id="path of a wrong type in a mapping"),
+    pytest.param(["new.flac", BytesLocation()], id="path-like that gives bytes"),
+    pytest.param(
+        {"new": "new.flac", "other": BytesLocation()}, id="path-like that gives bytes in a mapping"
+    ),
     pytest.param({"new": "new.flac", 1.5: "other.flac"}, id="float mapping key"),
     pytest.param({"new": "new.flac", True: "other.flac"}, id="bool mapping key"),
     pytest.param({"new": "new.flac", None: "other.flac"}, id="None mapping key"),

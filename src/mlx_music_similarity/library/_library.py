@@ -50,10 +50,14 @@ def _check_path_type(path: object) -> None:
     """Check that one path of a batch is of a type that a path may have.
 
     Raises:
-        TypeError: If `path` is not a `str` or an `os.PathLike`.
+        TypeError: If `path` is not a `str` or an `os.PathLike`, or is an `os.PathLike`
+            that does not give its path as a `str`.
     """
     if not isinstance(path, str | os.PathLike):
         raise TypeError(f"every path must be a str or an os.PathLike, not {type(path).__name__}")
+    text = os.fspath(path)
+    if not isinstance(text, str):
+        raise TypeError(f"every os.PathLike must give its path as a str, not {type(text).__name__}")
 
 
 def _read_mapping[K: str | int](
@@ -181,6 +185,9 @@ class Library:
             TypeError: If `key` is not a `str`, an `int` or `None` (a `bool` is not accepted
                 as an `int`), or if `path` is not a `str` or an `os.PathLike`. The key is
                 looked at first.
+            OSError: If `path` cannot be followed to its end: its symlinks lead round in a
+                circle, or it has a character in it that no path can have, such as a null
+                character.
             DuplicateKeyError: If a track in the library has this key.
             DuplicatePathError: If a track in the library has this file, however the path
                 to it was written.
@@ -299,6 +306,9 @@ class Library:
                 `int`), or if `path` is not a `str` or an `os.PathLike`, or if
                 `keep_analysis` is not a `bool`.
             KeyError: If no track in the library has this key.
+            OSError: If `path` cannot be followed to its end: its symlinks lead round in a
+                circle, or it has a character in it that no path can have, such as a null
+                character.
             DuplicatePathError: If another track in the library has this file, however the
                 path to it was written.
             FileNotFoundError: If there is nothing at `path`.
@@ -306,9 +316,15 @@ class Library:
             PermissionError: If the current user may not read the file.
         """
         validate_key(key)
-        location = normalise_path(path)
         if not isinstance(keep_analysis, bool):
             raise TypeError(f"keep_analysis must be a bool, not {type(keep_analysis).__name__}")
+        try:
+            location = normalise_path(path)
+        except OSError:
+            # An unknown key comes first, as it does in `set_paths`.
+            if key not in self._tracks:
+                raise KeyError(key) from None
+            raise
         # Nothing is changed until every check has passed, so a failure needs no undoing.
         self._tracks.check_path_change(key, location)
         _check_file(location)
@@ -362,6 +378,10 @@ class Library:
             `DuplicatePathError`. So when two tracks are to swap paths and one of the
             files is missing, the missing file is reported.
 
+            A change whose path cannot be followed to its end fails with the `OSError`
+            that `set_path` raises for it, and its track stays where it is, like one
+            that is not named in `paths`.
+
         Raises:
             TypeError: If `paths` is not a mapping, or has a key that is not a `str` or an
                 `int` (a `bool` is not accepted as an `int`), or a path that is not a `str`
@@ -376,9 +396,15 @@ class Library:
         # First each change on its own: it needs a track, and a file that could be read.
         locations: dict[str | int, Path] = {}
         file_errors: dict[str | int, OSError] = {}
+        unresolved: dict[str | int, OSError] = {}
         for key, path in batch:
             if key in self._tracks:
-                locations[key] = normalise_path(path)
+                try:
+                    locations[key] = normalise_path(path)
+                except OSError as error:
+                    # With no path to move to, its track stays, like one that is not named.
+                    unresolved[key] = error
+                    continue
                 try:
                     _check_file(locations[key])
                 except OSError as error:
@@ -396,7 +422,9 @@ class Library:
                 self._tracks.by_key(key).state = TrackState.PENDING
         failed: dict[str | int, Exception] = {}
         for key, _ in batch:
-            if key not in locations:
+            if key in unresolved:
+                failed[key] = unresolved[key]
+            elif key not in locations:
                 failed[key] = KeyError(key)
             elif key in fitting and key in file_errors:
                 failed[key] = file_errors[key]

@@ -189,8 +189,10 @@ class Library:
                 circle, or it has a character in it that no path can have, such as a null
                 character.
             DuplicateKeyError: If a track in the library has this key.
-            DuplicatePathError: If a track in the library has this file, however the path
-                to it was written.
+            DuplicatePathError: If a track in the library has this file. Two paths count
+                as one file when they lead to the same absolute path once symlinks are
+                followed. A file that is reached under another letter case, another
+                Unicode form of its name, or a hard link is not noticed.
             FileNotFoundError: If there is nothing at `path`.
             IsADirectoryError: If `path` leads to a directory.
             PermissionError: If the current user may not read the file.
@@ -309,8 +311,10 @@ class Library:
             OSError: If `path` cannot be followed to its end: its symlinks lead round in a
                 circle, or it has a character in it that no path can have, such as a null
                 character.
-            DuplicatePathError: If another track in the library has this file, however the
-                path to it was written.
+            DuplicatePathError: If another track in the library has this file. Two paths
+                count as one file when they lead to the same absolute path once symlinks
+                are followed. A file that is reached under another letter case, another
+                Unicode form of its name, or a hard link is not noticed.
             FileNotFoundError: If there is nothing at `path`.
             IsADirectoryError: If `path` leads to a directory.
             PermissionError: If the current user may not read the file.

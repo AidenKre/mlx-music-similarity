@@ -6,7 +6,7 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [
-    { name = "aidenkre", email = "aiden.kreeger@gmail.com" }
+    { name = "aidenkre", email = "103700176+AidenKre@users.noreply.github.com" }
 ]
 requires-python = ">=3.12"
 dependencies = [

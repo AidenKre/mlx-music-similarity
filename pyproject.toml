@@ -3,6 +3,8 @@ name = "mlx-music-similarity"
 version = "0.1.0"
 description = "Music similarity with Apple's MLX framework"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     { name = "aidenkre", email = "aiden.kreeger@gmail.com" }
 ]

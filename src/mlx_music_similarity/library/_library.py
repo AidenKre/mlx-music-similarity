@@ -3,37 +3,63 @@
 import os
 from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
-from typing import TypeGuard, overload
+from typing import Self, TypeGuard, overload
 
 import mlx.core as mx
 
-from mlx_music_similarity.errors import DuplicatePathError, LibraryError, NotAnalyzedError
+from mlx_music_similarity._files import check_file
+from mlx_music_similarity.errors import (
+    DuplicatePathError,
+    LibraryError,
+    LibraryFormatError,
+    NotAnalyzedError,
+)
 from mlx_music_similarity.index._exact import search
 from mlx_music_similarity.index._store import VectorStore
+from mlx_music_similarity.library._fileformat import read_library, write_library
 from mlx_music_similarity.library._helpers import default_key, normalise_path, validate_key
 from mlx_music_similarity.library._reports import AddReport, Match, SetPathsReport
 from mlx_music_similarity.library._tracks import TrackState, TrackTable
 
 
-def _is_readable(path: Path) -> bool:
-    """Say whether the current user may read what is at `path`, without opening it."""
-    return os.access(path, os.R_OK)
+def _is_writable(folder: Path) -> bool:
+    """Say whether the current user may put a file in `folder`, without writing anything."""
+    return os.access(folder, os.W_OK | os.X_OK)
 
 
-def _check_file(location: Path) -> None:
-    """Check that a track could be read from `location`, without opening anything.
+def _path_as_given(path: str | os.PathLike[str]) -> Path:
+    """Return `path` as a `Path` that names what was passed, with nothing in it resolved.
 
     Raises:
-        FileNotFoundError: If there is nothing at `location`.
-        IsADirectoryError: If `location` is a directory.
-        PermissionError: If the current user may not read the file.
+        TypeError: If `path` is not a `str` or an `os.PathLike`.
     """
-    if not location.exists():
-        raise FileNotFoundError(f"there is no file at {location}")
-    if location.is_dir():
-        raise IsADirectoryError(f"{location} is a directory, not a file")
-    if not _is_readable(location):
-        raise PermissionError(f"{location} cannot be read by the current user")
+    if not isinstance(path, str | os.PathLike):
+        raise TypeError(f"a path must be a str or an os.PathLike, not {type(path).__name__}")
+    return Path(path)
+
+
+def _count_pointing_nowhere(vectors: mx.array, lengths: mx.array) -> int:
+    """Count the vectors that point nowhere, so that no track can be compared by them.
+
+    Those are the vectors with a value that is not a finite number, and the ones whose
+    values are all zero. This waits for the device.
+
+    Args:
+        vectors: An array with one vector per line.
+        lengths: The length of each line of `vectors`, in the same order.
+    """
+    # Every such vector has a length that is zero or not a finite number, so the lengths
+    # pick out the lines worth reading value by value. The length does not settle it: a
+    # sound vector of very small or very large values also has a float32 length of zero or
+    # of infinity, since the squares of its values are out of reach of float32.
+    doubtful = ~(mx.isfinite(lengths) & (lengths > 0))
+    count = int(mx.sum(doubtful))
+    if not count:
+        return 0
+    # Sorted, the lines that are not doubtful come first, so the doubtful ones are the last.
+    values = vectors[mx.argsort(doubtful)[len(lengths) - count :]]
+    nowhere = mx.any(~mx.isfinite(values), axis=1) | mx.all(values == 0, axis=1)
+    return int(mx.sum(nowhere))
 
 
 def _is_key(key: object) -> TypeGuard[str | int]:
@@ -206,7 +232,7 @@ class Library:
             key = default_key(path)
         # Nothing is stored until every check has passed, so a failure needs no undoing.
         self._tracks.check_free(key, location)
-        _check_file(location)
+        check_file(location)
         self._tracks.add(key, location)
         return key
 
@@ -333,7 +359,7 @@ class Library:
             raise
         # Nothing is changed until every check has passed, so a failure needs no undoing.
         self._tracks.check_path_change(key, location)
-        _check_file(location)
+        check_file(location)
         self._tracks.set_path(key, location)
         if not keep_analysis:
             self._discard_analysis([key])
@@ -412,7 +438,7 @@ class Library:
                     unresolved[key] = error
                     continue
                 try:
-                    _check_file(locations[key])
+                    check_file(locations[key])
                 except OSError as error:
                     file_errors[key] = error
         # Then the changes together, first as if every file could be read. As in
@@ -508,12 +534,124 @@ class Library:
         found.sort(key=lambda pair: (-pair[1], pair[0].place))
         return [Match(matched.key, score) for matched, score in found[:k]]
 
+    def save(self, path: str | os.PathLike[str]) -> None:
+        """Put everything the library holds into one file, which `load` reads back.
+
+        The file holds every track, pending ones too: its key, its stored path and whether
+        it has been analysed, in the order of the tracks, with the vectors of the analysed
+        ones. No audio goes into it.
+
+        The file is named exactly `path`. Nothing is added to the name, a relative path
+        starts from the working folder, and a leading `~` is not read as the home folder.
+        A file that is already there is replaced in one step, so a save that fails or is
+        cut short leaves that file whole, never part of a new one.
+
+        The library is the same after a save as before it, whether the save worked or not.
+
+        Args:
+            path: Where the file is to be.
+
+        Raises:
+            TypeError: If `path` is not a `str` or an `os.PathLike`.
+            FileNotFoundError: If the folder that the file is to be in does not exist.
+            IsADirectoryError: If `path` is a directory.
+            PermissionError: If the current user may not write in that folder.
+            ValueError: If `path` cannot name a file, such as one holding a null
+                character.
+            UnicodeEncodeError: If a key cannot be written as UTF-8 text.
+            OSError: If the file cannot be written for another reason.
+            RuntimeError: If MLX fails while it writes the file.
+        """
+        target = _path_as_given(path)
+        folder = target.parent
+        # MLX reports a folder that is missing or closed to writing as a bare RuntimeError,
+        # so these are looked for here, before anything is written.
+        if not folder.exists():
+            raise FileNotFoundError(f"there is no folder {folder} to save into")
+        if target.is_dir():
+            raise IsADirectoryError(f"{target} is a directory, not a file")
+        if not _is_writable(folder):
+            raise PermissionError(f"the current user may not write in {folder}")
+        store = self._store
+        if store is None:
+            # No vector has settled a length yet, so the array has no columns either. That
+            # is how `load` tells a library that never had a vector.
+            vectors = mx.zeros((0, 0))
+        else:
+            # Compacted to every vector a track has, the store is one block whose lines are
+            # in the order of their tracks, which is what the file holds.
+            self._compact(store)
+            vectors = store.blocks[0] if store.blocks else mx.zeros((0, store.dimension))
+        write_library(target, self._tracks, vectors)
+
+    @classmethod
+    def load(cls, path: str | os.PathLike[str]) -> Self:
+        """Return a new library read from a file that `save` wrote.
+
+        It has the tracks of the saved library in their order, each with its key, its
+        stored path and its vector if it was analysed. A key that is an `int` comes back
+        as an `int`, and one that is a `str` as a `str`. The library is of the class this
+        is called on, which is created without arguments.
+
+        The audio files are not looked for, so loading works when they are gone. The
+        vectors are read in full before this returns: the library does not need the file
+        afterwards. Nothing in the file is run as code. `path` is taken as `save` takes it.
+
+        Args:
+            path: Where the file is.
+
+        Raises:
+            TypeError: If `path` is not a `str` or an `os.PathLike`.
+            FileNotFoundError: If there is nothing at `path`.
+            IsADirectoryError: If `path` is a directory.
+            PermissionError: If the current user may not read the file.
+            LibraryFormatError: If `path` is not a regular file, such as a named pipe or a
+                device, or the file is not a library file, or is damaged, or was written in
+                a later version of the format than this package reads.
+        """
+        location = _path_as_given(path)
+        check_file(location)
+        # Opening a named pipe would wait until something opened it to write, maybe for
+        # ever, and a device or a socket holds no library either, so none is opened.
+        if not location.is_file():
+            raise LibraryFormatError(f"{location} is not a regular file, so it holds no library")
+        tracks, vectors = read_library(location)
+        # MLX reads the values from the file when they are first asked for. Asking here
+        # means that a file which cannot give them is reported now, as a fault of the file,
+        # and not by whatever search or save comes first.
+        try:
+            mx.eval(vectors)
+        except RuntimeError as error:
+            raise LibraryFormatError(
+                f"the vectors in {location} cannot be read: {error}"
+            ) from error
+        library = cls()
+        library._tracks = tracks
+        # An array without lines or columns is what `save` writes for a library that never
+        # had a vector, which has no store. Any other array says how long the vectors are.
+        if vectors.shape != (0, 0):
+            library._store = VectorStore.from_block(vectors)
+            # A vector with a value that is not a finite number, or with no value but zero,
+            # would be left out of every result without an error, so a file that holds one
+            # is refused. The lengths are those the store keeps for its searches: they are
+            # worked out here, once, and not again by a search. They show which vectors
+            # need reading value by value, which is normally none.
+            unusable = _count_pointing_nowhere(vectors, library._store.norms())
+            if unusable:
+                raise LibraryFormatError(
+                    f"{unusable} of the {len(vectors)} vectors in {location} cannot be used: "
+                    "every value of a vector must be a finite number, and one of them not zero"
+                )
+        return library
+
     def _attach_vector(self, key: str | int, vector: mx.array) -> None:
         """Give a track the vector that analysis found for it, and mark the track analysed.
 
-        The vector is not evaluated here. The first vector a library is given settles how
-        many values every later one must have. When an error is raised, the library is left
-        as it was.
+        The vector is kept as it is given, and as a rule it is not evaluated here. The
+        exception is a vector that fills a chunk of the vector store, or its tail: the store
+        then has MLX work out that chunk or block at once, this vector with it, so the call
+        waits for the device. The first vector a library is given settles how many values
+        every later one must have. When an error is raised, the library is left as it was.
 
         Args:
             key: The key of the track. Its type is not checked.

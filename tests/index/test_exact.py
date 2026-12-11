@@ -1,5 +1,7 @@
 """The exact search: every live row's cosine with the query row, best first."""
 
+from collections.abc import Callable
+
 import mlx.core as mx
 import pytest
 
@@ -7,6 +9,9 @@ from mlx_music_similarity._mlx import to_list
 from mlx_music_similarity.index import _exact
 from mlx_music_similarity.index._exact import search
 from mlx_music_similarity.index._store import VectorStore
+
+# The types of the helpers that the conftest files hand out.
+type IsEvaluated = Callable[[mx.array], bool]
 
 # A score is worked out in float32, whose rounding is more than ten times finer than this.
 TOLERANCE = 1e-6
@@ -37,16 +42,6 @@ def store_of(vectors: list[list[float]], tail_threshold: int = 2) -> VectorStore
 def rows_of(found: list[tuple[int, float]]) -> list[int]:
     """Return the rows of a search result, in the order they were returned."""
     return [row for row, _ in found]
-
-
-def is_evaluated(array: mx.array) -> bool:
-    """Return whether `array` holds its values already, without making MLX work them out."""
-    try:
-        # MLX only tells the size of the memory behind an array that has been evaluated.
-        mx.get_array_buffer_size(array)
-    except ValueError:
-        return False
-    return True
 
 
 def test_scores_are_the_cosines_of_the_rows_with_the_query_row() -> None:
@@ -208,9 +203,11 @@ def test_search_spans_several_blocks_and_the_tail() -> None:
 # across the cut, and the other two rank every row.
 @pytest.mark.parametrize("k", [1, 2, None, 10])
 def test_search_forces_exactly_one_evaluation(
-    k: int | None, monkeypatch: pytest.MonkeyPatch
+    k: int | None, monkeypatch: pytest.MonkeyPatch, is_evaluated: IsEvaluated
 ) -> None:
-    store = VectorStore(3, tail_threshold=2)
+    # The vectors stay loose in the tail: the store works a chunk or a block out when it
+    # is full, and here nothing may have a value before the search asks for one.
+    store = VectorStore(3)
     for vector in [QUERY, NEAR, FAR, NEAR, SAME, NEAR, ACROSS]:
         # A vector that is still a computation, so that nothing the store holds has a value
         # until something forces one.

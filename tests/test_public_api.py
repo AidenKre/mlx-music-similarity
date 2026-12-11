@@ -10,6 +10,7 @@ import mlx_music_similarity
 PUBLIC_NAMES = [
     "Library",
     "AddReport",
+    "AnalyzeReport",
     "SetPathsReport",
     "Match",
     "LibraryError",

@@ -1,4 +1,4 @@
-"""The reports a library hands back after working through a batch of tracks."""
+"""What a library hands back: a report on a batch of tracks, and the matches of a search."""
 
 from dataclasses import dataclass
 
@@ -29,3 +29,22 @@ class SetPathsReport:
 
     updated: list[str | int]
     failed: dict[str | int, Exception]
+
+
+@dataclass(frozen=True)
+class Match:
+    """One track found by `Library.similar`. Its attributes cannot be set again or deleted.
+
+    A match is not a tuple: what it holds is read by name only.
+
+    Attributes:
+        key: The key of the track that was found.
+        score: How alike that track and the query track are. It is a finite number, and
+            among the matches of one call a higher score means a closer match. Nothing
+            else about it is fixed: not the range it lies in, not what any one value
+            means, and not that scores from different methods, or from different versions
+            of this package, can be set side by side.
+    """
+
+    key: str | int
+    score: float

@@ -13,7 +13,7 @@ from .errors import (
     NotAnalyzedError,
 )
 from .library._library import Library
-from .library._reports import AddReport, SetPathsReport
+from .library._reports import AddReport, Match, SetPathsReport
 
 __all__ = [
     "AddReport",
@@ -24,6 +24,7 @@ __all__ = [
     "Library",
     "LibraryError",
     "LibraryFormatError",
+    "Match",
     "MethodMismatchError",
     "MissingDependencyError",
     "MissingWeightsError",

@@ -5,10 +5,10 @@ Every test runs inside a temporary folder, so the paths here are written relativ
 
 from pathlib import Path
 
+import mlx.core as mx
 import pytest
 
 from mlx_music_similarity import Library
-from mlx_music_similarity.library._tracks import TrackState
 
 
 @pytest.fixture(autouse=True)
@@ -21,8 +21,8 @@ def music(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def mark_analysed(lib: Library, key: str | int) -> None:
-    """Stand in for analysis, which nothing public can do yet: set the state of one track."""
-    lib._tracks.by_key(key).state = TrackState.ANALYSED
+    """Stand in for analysis, which nothing public can do yet: give one track a vector."""
+    lib._attach_vector(key, mx.array([1.0, 0.0, 0.0]))
 
 
 def test_pending_maps_the_key_of_each_pending_track_to_its_stored_path_in_library_order(

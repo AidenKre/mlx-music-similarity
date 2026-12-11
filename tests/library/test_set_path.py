@@ -7,6 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import mlx.core as mx
 import pytest
 
 from mlx_music_similarity import DuplicatePathError, Library
@@ -33,7 +34,7 @@ def lib() -> Library:
     library.add_track("held.flac", key=1)
     library.add_track("last.flac", key="apple")
     # Stand in for analysis, which nothing public can do yet.
-    library._tracks.by_key(1).state = TrackState.ANALYSED
+    library._attach_vector(1, mx.array([1.0, 0.0, 0.0]))
     return library
 
 

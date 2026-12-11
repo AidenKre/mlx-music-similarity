@@ -11,6 +11,7 @@ PUBLIC_NAMES = [
     "Library",
     "AddReport",
     "SetPathsReport",
+    "Match",
     "LibraryError",
     "DuplicateKeyError",
     "DuplicatePathError",

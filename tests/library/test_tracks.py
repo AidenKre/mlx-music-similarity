@@ -414,3 +414,285 @@ def test_rejected_paths_set_together_leave_the_table_unchanged(
     assert {path: trio.by_path(path) for path in before.values()} == holders
     assert trio.by_path(MUSIC / "moved.mp3") is None
     assert trio.by_path(MUSIC / "d.mp3") is None
+
+
+def test_track_added_later_has_a_higher_place() -> None:
+    table = TrackTable()
+    places = [table.add(key, MUSIC / f"{key}.mp3").place for key in ["b", "a", "c"]]
+    assert places[0] < places[1] < places[2]
+
+
+def test_track_added_after_a_removal_is_placed_after_every_track_that_stayed() -> None:
+    table = TrackTable()
+    for key in ["a", "b", "c"]:
+        table.add(key, MUSIC / f"{key}.mp3")
+    table.remove("a")
+    added = table.add("d", MUSIC / "d.mp3")
+    assert added.place > table.by_key("c").place
+
+
+def test_new_track_has_no_row() -> None:
+    table = TrackTable()
+    assert table.add("a", MUSIC / "a.mp3").row is None
+
+
+def test_row_set_for_a_track_is_kept_on_the_track() -> None:
+    table = TrackTable()
+    added = table.add("a", MUSIC / "a.mp3")
+    table.set_row("a", 3)
+    assert added.row == 3
+
+
+def test_track_is_found_by_its_row() -> None:
+    table = TrackTable()
+    first = table.add("a", MUSIC / "a.mp3")
+    second = table.add("b", MUSIC / "b.mp3")
+    table.set_row("b", 0)
+    table.set_row("a", 1)
+    assert table.by_row(0) is second
+    assert table.by_row(1) is first
+
+
+def test_looking_up_a_row_that_no_track_has_raises_key_error() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    table.set_row("a", 0)
+    with pytest.raises(KeyError):
+        table.by_row(1)
+
+
+def test_setting_a_row_leaves_the_state_of_the_track_alone() -> None:
+    table = TrackTable()
+    added = table.add("a", MUSIC / "a.mp3")
+    table.set_row("a", 0)
+    assert added.state is TrackState.PENDING
+
+
+def test_setting_the_row_of_an_absent_key_raises_key_error() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    with pytest.raises(KeyError):
+        table.set_row("b", 0)
+
+
+def test_setting_a_second_row_for_a_track_raises_value_error() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    table.set_row("a", 0)
+    with pytest.raises(ValueError, match="row"):
+        table.set_row("a", 1)
+
+
+def test_rejected_second_row_leaves_the_table_unchanged() -> None:
+    table = TrackTable()
+    added = table.add("a", MUSIC / "a.mp3")
+    table.set_row("a", 0)
+    with pytest.raises(ValueError, match="row"):
+        table.set_row("a", 1)
+    assert added.row == 0
+    assert table.by_row(0) is added
+    with pytest.raises(KeyError):
+        table.by_row(1)
+
+
+def test_removing_a_track_frees_its_row() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    table.set_row("a", 0)
+    table.remove("a")
+    with pytest.raises(KeyError):
+        table.by_row(0)
+
+
+def test_clearing_a_row_leaves_the_track_without_one() -> None:
+    table = TrackTable()
+    added = table.add("a", MUSIC / "a.mp3")
+    table.set_row("a", 3)
+    table.clear_row("a")
+    assert added.row is None
+
+
+def test_clearing_a_row_returns_the_row_the_track_had() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    table.set_row("a", 3)
+    assert table.clear_row("a") == 3
+
+
+def test_cleared_row_no_longer_finds_the_track() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    table.set_row("a", 3)
+    table.clear_row("a")
+    with pytest.raises(KeyError):
+        table.by_row(3)
+
+
+def test_clearing_a_row_leaves_the_rows_of_the_other_tracks_alone() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    other = table.add("b", MUSIC / "b.mp3")
+    table.set_row("a", 0)
+    table.set_row("b", 1)
+    table.clear_row("a")
+    assert other.row == 1
+    assert table.by_row(1) is other
+
+
+def test_clearing_the_row_of_a_track_without_one_returns_none() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    assert table.clear_row("a") is None
+
+
+def test_clearing_a_row_leaves_the_state_of_the_track_alone() -> None:
+    table = TrackTable()
+    added = table.add("a", MUSIC / "a.mp3")
+    table.set_row("a", 0)
+    added.state = TrackState.ANALYSED
+    table.clear_row("a")
+    assert added.state is TrackState.ANALYSED
+
+
+def test_clearing_the_row_of_an_absent_key_raises_key_error() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    with pytest.raises(KeyError):
+        table.clear_row("b")
+
+
+def test_track_whose_row_was_cleared_can_be_given_a_row_again() -> None:
+    table = TrackTable()
+    added = table.add("a", MUSIC / "a.mp3")
+    table.set_row("a", 0)
+    table.clear_row("a")
+    table.set_row("a", 5)
+    assert added.row == 5
+    assert table.by_row(5) is added
+
+
+@pytest.fixture
+def rowed() -> TrackTable:
+    """A table with the tracks "a", "b", "c" and "d", in that order.
+
+    The rows were given against that order: "c" has row 0, "a" row 1 and "d" row 2. The
+    track "b" has none.
+    """
+    table = TrackTable()
+    for key in ["a", "b", "c", "d"]:
+        table.add(key, MUSIC / f"{key}.mp3")
+    for row, key in enumerate(["c", "a", "d"]):
+        table.set_row(key, row)
+    return table
+
+
+def rows_in(table: TrackTable) -> dict[str | int, int | None]:
+    """Return the row of each track, under its key."""
+    return {track.key: track.row for track in table}
+
+
+def test_rows_are_listed_in_the_order_of_their_tracks(rowed: TrackTable) -> None:
+    assert rowed.rows() == [1, 0, 2]
+
+
+def test_table_without_rows_lists_none() -> None:
+    table = TrackTable()
+    table.add("a", MUSIC / "a.mp3")
+    assert table.rows() == []
+
+
+def test_cleared_row_is_no_longer_listed(rowed: TrackTable) -> None:
+    rowed.clear_row("c")
+    assert rowed.rows() == [1, 2]
+
+
+def test_row_of_a_removed_track_is_no_longer_listed(rowed: TrackTable) -> None:
+    rowed.remove("a")
+    assert rowed.rows() == [0, 2]
+
+
+def renumber(table: TrackTable, new_rows: dict[int, int]) -> None:
+    """Renumber the rows of `table` in the two steps it has for that: plan, then apply."""
+    table.apply_rows(table.plan_rows(new_rows))
+
+
+def test_renumbering_gives_each_track_its_new_row(rowed: TrackTable) -> None:
+    renumber(rowed, {1: 0, 0: 1, 2: 7})
+    assert rows_in(rowed) == {"a": 0, "b": None, "c": 1, "d": 7}
+
+
+def test_tracks_are_found_by_their_new_rows_after_renumbering(rowed: TrackTable) -> None:
+    renumber(rowed, {1: 0, 0: 1, 2: 7})
+    assert rowed.by_row(0) is rowed.by_key("a")
+    assert rowed.by_row(1) is rowed.by_key("c")
+    assert rowed.by_row(7) is rowed.by_key("d")
+
+
+def test_row_that_was_renumbered_away_finds_no_track(rowed: TrackTable) -> None:
+    renumber(rowed, {1: 0, 0: 1, 2: 7})
+    with pytest.raises(KeyError):
+        rowed.by_row(2)
+
+
+def test_plan_for_new_rows_holds_the_track_that_is_to_have_each_row(rowed: TrackTable) -> None:
+    plan = rowed.plan_rows({1: 0, 0: 1, 2: 7})
+    assert {row: track.key for row, track in plan.items()} == {0: "a", 1: "c", 7: "d"}
+
+
+def test_planning_new_rows_changes_nothing(rowed: TrackTable) -> None:
+    rowed.plan_rows({1: 0, 0: 1, 2: 7})
+    assert rows_in(rowed) == {"a": 1, "b": None, "c": 0, "d": 2}
+    assert [rowed.by_row(row).key for row in [0, 1, 2]] == ["c", "a", "d"]
+    assert rowed.rows() == [1, 0, 2]
+    with pytest.raises(KeyError):
+        rowed.by_row(7)
+
+
+def test_applying_a_plan_for_new_rows_again_leaves_the_table_as_the_first_time_did(
+    rowed: TrackTable,
+) -> None:
+    plan = rowed.plan_rows({1: 0, 0: 1, 2: 7})
+    rowed.apply_rows(plan)
+    rowed.apply_rows(plan)
+    assert rows_in(rowed) == {"a": 0, "b": None, "c": 1, "d": 7}
+    assert [rowed.by_row(row).key for row in [0, 1, 7]] == ["a", "c", "d"]
+    assert rowed.rows() == [0, 1, 7]
+
+
+def test_applying_a_plan_for_new_rows_puts_right_what_an_interrupted_apply_left(
+    rowed: TrackTable,
+) -> None:
+    plan = rowed.plan_rows({1: 0, 0: 1, 2: 7})
+    # What an apply leaves that was interrupted after its first track: "c" has its new row,
+    # which "a" still has as its old one, and tracks are still found by their old rows.
+    rowed.by_key("c").row = 1
+    rowed.apply_rows(plan)
+    assert rows_in(rowed) == {"a": 0, "b": None, "c": 1, "d": 7}
+    assert [rowed.by_row(row).key for row in [0, 1, 7]] == ["a", "c", "d"]
+    assert rowed.rows() == [0, 1, 7]
+
+
+def test_renumbering_without_a_new_row_for_a_track_raises_key_error(rowed: TrackTable) -> None:
+    with pytest.raises(KeyError):
+        rowed.plan_rows({1: 0, 0: 1})
+
+
+def test_renumbering_two_tracks_to_the_same_row_raises_value_error(rowed: TrackTable) -> None:
+    with pytest.raises(ValueError, match="row"):
+        rowed.plan_rows({1: 0, 0: 0, 2: 1})
+
+
+@pytest.mark.parametrize(
+    ("new_rows", "error"),
+    [({1: 5, 0: 6}, KeyError), ({1: 5, 0: 5, 2: 6}, ValueError)],
+    ids=["a track without a new row", "two tracks to the same row"],
+)
+def test_rejected_renumbering_leaves_the_table_unchanged(
+    rowed: TrackTable, new_rows: dict[int, int], error: type[Exception]
+) -> None:
+    with pytest.raises(error):
+        rowed.plan_rows(new_rows)
+    assert rows_in(rowed) == {"a": 1, "b": None, "c": 0, "d": 2}
+    assert [rowed.by_row(row).key for row in [0, 1, 2]] == ["c", "a", "d"]
+    with pytest.raises(KeyError):
+        rowed.by_row(5)

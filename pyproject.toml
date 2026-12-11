@@ -3,8 +3,10 @@ name = "mlx-music-similarity"
 version = "0.1.0"
 description = "Music similarity with Apple's MLX framework"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
-    { name = "aidenkre", email = "aiden.kreeger@gmail.com" }
+    { name = "aidenkre", email = "103700176+AidenKre@users.noreply.github.com" }
 ]
 requires-python = ">=3.12"
 dependencies = [
@@ -17,8 +19,36 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "mypy>=2.4.1",
     "pytest>=9.2.0",
+    "ruff>=0.17.6",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = ["--import-mode=importlib"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "RUF", "D"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D"]
+"tools/**" = ["D"]
+"benchmarks/**" = ["D"]
+
+[tool.mypy]
+files = ["src", "tests"]
+python_version = "3.12"
+strict = true
+disallow_untyped_calls = false
+
+[[tool.mypy.overrides]]
+module = ["mlx.nn", "mlx.nn.*"]
+implicit_reexport = true

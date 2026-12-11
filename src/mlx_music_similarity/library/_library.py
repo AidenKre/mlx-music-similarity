@@ -1,0 +1,455 @@
+"""The library: the object that a caller registers tracks with."""
+
+import os
+from collections.abc import Iterable, Iterator, Mapping
+from pathlib import Path
+from typing import TypeGuard, overload
+
+from mlx_music_similarity.errors import DuplicatePathError, LibraryError
+from mlx_music_similarity.library._helpers import default_key, normalise_path, validate_key
+from mlx_music_similarity.library._reports import AddReport, SetPathsReport
+from mlx_music_similarity.library._tracks import TrackState, TrackTable
+
+
+def _is_readable(path: Path) -> bool:
+    """Say whether the current user may read what is at `path`, without opening it."""
+    return os.access(path, os.R_OK)
+
+
+def _check_file(location: Path) -> None:
+    """Check that a track could be read from `location`, without opening anything.
+
+    Raises:
+        FileNotFoundError: If there is nothing at `location`.
+        IsADirectoryError: If `location` is a directory.
+        PermissionError: If the current user may not read the file.
+    """
+    if not location.exists():
+        raise FileNotFoundError(f"there is no file at {location}")
+    if location.is_dir():
+        raise IsADirectoryError(f"{location} is a directory, not a file")
+    if not _is_readable(location):
+        raise PermissionError(f"{location} cannot be read by the current user")
+
+
+def _is_key(key: object) -> TypeGuard[str | int]:
+    """Say whether `key` is of a type that a track key may have."""
+    try:
+        validate_key(key)
+    except TypeError:
+        return False
+    return True
+
+
+def _check_path_type(path: object) -> None:
+    """Check that one path of a batch is of a type that a path may have.
+
+    Raises:
+        TypeError: If `path` is not a `str` or an `os.PathLike`, or is an `os.PathLike`
+            that does not give its path as a `str`.
+    """
+    if not isinstance(path, str | os.PathLike):
+        raise TypeError(f"every path must be a str or an os.PathLike, not {type(path).__name__}")
+    text = os.fspath(path)
+    if not isinstance(text, str):
+        raise TypeError(f"every os.PathLike must give its path as a str, not {type(text).__name__}")
+
+
+def _read_mapping[K: str | int](
+    paths: Mapping[K, str | os.PathLike[str]],
+) -> list[tuple[str | int, str | os.PathLike[str]]]:
+    """Return each key of a mapping from key to path with its path, in input order.
+
+    Raises:
+        TypeError: If the mapping holds a key or a path of a wrong type.
+    """
+    batch: list[tuple[str | int, str | os.PathLike[str]]] = list(paths.items())
+    for key, path in batch:
+        validate_key(key)
+        _check_path_type(path)
+    return batch
+
+
+def _read_batch[K: str | int](
+    tracks: Iterable[str | os.PathLike[str]] | Mapping[K, str | os.PathLike[str]],
+) -> list[tuple[str | int, str | os.PathLike[str]]]:
+    """Read a batch to its end and return the key and path of each track, in input order.
+
+    A track that comes without a key is given the one it would get if added on its own.
+
+    Raises:
+        TypeError: If `tracks` is one path, or cannot be iterated over, or holds a path or
+            a key of a wrong type.
+    """
+    expected = "tracks must be an iterable of paths or a mapping from key to path"
+    if isinstance(tracks, str | os.PathLike):
+        raise TypeError(f"{expected}, not one path")
+    if isinstance(tracks, Mapping):
+        return _read_mapping(tracks)
+    try:
+        iterator = iter(tracks)
+    except TypeError:
+        raise TypeError(f"{expected}, not {type(tracks).__name__}") from None
+    paths = list(iterator)
+    for path in paths:
+        _check_path_type(path)
+    return [(default_key(path), path) for path in paths]
+
+
+def _changes_that_fit(table: TrackTable, wanted: Mapping[str | int, Path]) -> dict[str | int, Path]:
+    """Pick, from path changes that could each be made alone, those that can be made together.
+
+    A change is left out when another track would have its path once the rest are made:
+    a track that stays where it is, or the track of a change that comes earlier in `wanted`
+    and aims at the same path. Leaving a change out makes its track stay where it is, so
+    this is followed through until nothing more has to be left out. The work grows with
+    the number of changes, not with the number of tracks.
+
+    Args:
+        table: The tracks as they are now.
+        wanted: The new path of each track, normalised, under the key of the track. Every
+            key is in `table`.
+
+    Returns:
+        The changes to make, in the order they have in `wanted`.
+    """
+    # A track that is given the path it already has stays where it is, like one not named.
+    moves = {key: path for key, path in wanted.items() if table.by_key(key).path != path}
+    first_to: dict[Path, str | int] = {}
+    to_drop: list[str | int] = []
+    for key, path in moves.items():
+        holder = table.by_path(path)
+        stays = holder is not None and holder.key not in moves
+        if stays or first_to.setdefault(path, key) != key:
+            to_drop.append(key)
+    dropped: set[str | int] = set()
+    while to_drop:
+        key = to_drop.pop()
+        if key not in dropped:
+            dropped.add(key)
+            # Its track stays after all, so the move that was to take its place fails too.
+            follower = first_to.get(table.by_key(key).path)
+            if follower is not None:
+                to_drop.append(follower)
+    return {key: path for key, path in wanted.items() if key not in dropped}
+
+
+class Library:
+    """A collection of music tracks, each with a key and the path of its audio file."""
+
+    def __init__(self) -> None:
+        """Start with no tracks."""
+        self._tracks = TrackTable()
+
+    def __len__(self) -> int:
+        """Count the tracks, whether or not they have been analysed."""
+        return len(self._tracks)
+
+    def __contains__(self, key: object) -> bool:
+        """Say whether a track has this key. For a value that cannot be a key, the answer is no."""
+        return _is_key(key) and key in self._tracks
+
+    def __iter__(self) -> Iterator[str | int]:
+        """Go through the keys of the tracks, in the order the tracks were added."""
+        return (track.key for track in self._tracks)
+
+    @property
+    def method(self) -> None:
+        """The method the tracks were analysed with, or `None` while none has been analysed.
+
+        This can be read but not assigned.
+        """
+        return None
+
+    def add_track(self, path: str | os.PathLike[str], *, key: str | int | None = None) -> str | int:
+        """Register one track. The file is looked for but not opened, and no audio is read.
+
+        Whether the file holds audio that can be decoded is not looked at here. The problems
+        listed under Raises are looked for in that order, and the first one found is raised.
+        When one is raised, the library is left as it was.
+
+        Args:
+            path: Where the audio file is.
+            key: The key to give the track. When it is left out, the key is the text of
+                `path`, exactly as it was passed.
+
+        Returns:
+            The key of the new track: `key` if one was given, otherwise the text of `path`.
+
+        Raises:
+            TypeError: If `key` is not a `str`, an `int` or `None` (a `bool` is not accepted
+                as an `int`), or if `path` is not a `str` or an `os.PathLike`. The key is
+                looked at first.
+            OSError: If `path` cannot be followed to its end: its symlinks lead round in a
+                circle, or it has a character in it that no path can have, such as a null
+                character.
+            DuplicateKeyError: If a track in the library has this key.
+            DuplicatePathError: If a track in the library has this file. Two paths count
+                as one file when they lead to the same absolute path once symlinks are
+                followed. A file that is reached under another letter case, another
+                Unicode form of its name, or a hard link is not noticed.
+            FileNotFoundError: If there is nothing at `path`.
+            IsADirectoryError: If `path` leads to a directory.
+            PermissionError: If the current user may not read the file.
+        """
+        if key is not None:
+            validate_key(key)
+        location = normalise_path(path)
+        if key is None:
+            key = default_key(path)
+        # Nothing is stored until every check has passed, so a failure needs no undoing.
+        self._tracks.check_free(key, location)
+        _check_file(location)
+        self._tracks.add(key, location)
+        return key
+
+    # A mapping is invariant in its key type, so `Mapping[str | int, ...]` alone would turn
+    # away a `dict[int, str]`. The first overload reads a dict written in the call; the
+    # second takes a mapping whose keys are all of one allowed type.
+    @overload
+    def add_tracks(self, tracks: Mapping[str | int, str | os.PathLike[str]]) -> AddReport: ...
+    @overload
+    def add_tracks[K: str | int](self, tracks: Mapping[K, str | os.PathLike[str]]) -> AddReport: ...
+    @overload
+    def add_tracks(self, tracks: Iterable[str | os.PathLike[str]]) -> AddReport: ...
+    def add_tracks[K: str | int](
+        self,
+        tracks: Iterable[str | os.PathLike[str]] | Mapping[K, str | os.PathLike[str]],
+    ) -> AddReport:
+        """Add a batch of tracks, noting each one that is turned away instead of raising.
+
+        The tracks are taken in the order given, and each is handled as `add_track` would
+        handle it. One that fails does not stop the others from being added. A key or a
+        file that comes twice in one batch is added the first time and turned away after.
+        The report holds one error for a key: when tracks fail under the same key more
+        than once, it is the error of the last of them.
+
+        The whole of `tracks` is read, and the type of every key and path in it checked,
+        before the first track is added.
+
+        Args:
+            tracks: Either the paths of the audio files, each of which gets the key that
+                `add_track` gives a track added without one, or a mapping from the key of
+                each track to its path.
+
+        Returns:
+            A report of the keys that were added and of the tracks that were not.
+
+        Raises:
+            TypeError: If `tracks` is one path rather than a collection of them, or cannot
+                be iterated over, or holds a path that is not a `str` or an `os.PathLike`,
+                or is a mapping with a key that is not a `str` or an `int` (a `bool` is not
+                accepted as an `int`). Nothing has been added when this is raised.
+        """
+        added: list[str | int] = []
+        failed: dict[str | int, Exception] = {}
+        for key, path in _read_batch(tracks):
+            try:
+                self.add_track(path, key=key)
+            except (OSError, LibraryError) as error:
+                failed[key] = error
+            else:
+                added.append(key)
+        return AddReport(added, failed)
+
+    def pending(self) -> dict[str | int, Path]:
+        """List the tracks that are still to be analysed, in the order they were added.
+
+        Returns:
+            The stored path of each such track, under its key. The dict is built afresh on
+            every call and belongs to the caller: the library is not touched by what is
+            done to it, and it does not follow later changes to the library.
+        """
+        return {
+            track.key: track.path for track in self._tracks if track.state is TrackState.PENDING
+        }
+
+    def get_path(self, key: str | int) -> Path:
+        """Return the path stored for a track: absolute, with symlinks followed.
+
+        Args:
+            key: The key of the track.
+
+        Raises:
+            TypeError: If `key` is not a `str` or an `int` (a `bool` is not accepted as an
+                `int`).
+            KeyError: If no track in the library has this key.
+        """
+        validate_key(key)
+        return self._tracks.by_key(key).path
+
+    def set_path(
+        self, key: str | int, path: str | os.PathLike[str], *, keep_analysis: bool = False
+    ) -> None:
+        """Change which file a track is read from. The file is looked for but not opened.
+
+        The track keeps its key, also when that key was the text of its old path, and its
+        place in the order of the tracks. The problems listed under Raises are looked for
+        in that order, and the first one found is raised. When one is raised, the library
+        is left as it was.
+
+        Args:
+            key: The key of the track.
+            path: Where the audio file is now.
+            keep_analysis: What becomes of the analysis of the track. By default it is
+                dropped and the track is pending again, even when `path` is the path the
+                track already has, so this is also the way to have one track analysed
+                anew. Pass `True` when the same audio has only moved: the track then stays
+                as it is, analysed or pending. Whether the new file does hold the same
+                audio is not checked.
+
+        Raises:
+            TypeError: If `key` is not a `str` or an `int` (a `bool` is not accepted as an
+                `int`), or if `path` is not a `str` or an `os.PathLike`, or if
+                `keep_analysis` is not a `bool`.
+            KeyError: If no track in the library has this key.
+            OSError: If `path` cannot be followed to its end: its symlinks lead round in a
+                circle, or it has a character in it that no path can have, such as a null
+                character.
+            DuplicatePathError: If another track in the library has this file. Two paths
+                count as one file when they lead to the same absolute path once symlinks
+                are followed. A file that is reached under another letter case, another
+                Unicode form of its name, or a hard link is not noticed.
+            FileNotFoundError: If there is nothing at `path`.
+            IsADirectoryError: If `path` leads to a directory.
+            PermissionError: If the current user may not read the file.
+        """
+        validate_key(key)
+        if not isinstance(keep_analysis, bool):
+            raise TypeError(f"keep_analysis must be a bool, not {type(keep_analysis).__name__}")
+        try:
+            location = normalise_path(path)
+        except OSError:
+            # An unknown key comes first, as it does in `set_paths`.
+            if key not in self._tracks:
+                raise KeyError(key) from None
+            raise
+        # Nothing is changed until every check has passed, so a failure needs no undoing.
+        self._tracks.check_path_change(key, location)
+        _check_file(location)
+        track = self._tracks.set_path(key, location)
+        if not keep_analysis:
+            track.state = TrackState.PENDING
+
+    # Two overloads for the reason given at `add_tracks`.
+    @overload
+    def set_paths(
+        self, paths: Mapping[str | int, str | os.PathLike[str]], *, keep_analysis: bool = False
+    ) -> SetPathsReport: ...
+    @overload
+    def set_paths[K: str | int](
+        self, paths: Mapping[K, str | os.PathLike[str]], *, keep_analysis: bool = False
+    ) -> SetPathsReport: ...
+    def set_paths[K: str | int](
+        self,
+        paths: Mapping[K, str | os.PathLike[str]],
+        *,
+        keep_analysis: bool = False,
+    ) -> SetPathsReport:
+        """Change which file each of many tracks is read from, noting failures instead of raising.
+
+        Each change is what `set_path` would make, and one that fails does not stop the
+        others. A change that fails leaves its track as it was: its path, and whether it
+        is analysed. The files are looked for but not opened.
+
+        Whether a path is taken is judged by where the tracks are once every change that
+        is made has been made, not one change at a time. So a track may be given the path
+        that another track of the same call leaves, and two tracks may swap their paths.
+        A change fails when its path would then belong to another track. This is so for
+        the path of a track that stays where it is, whether because it is not named in
+        `paths`, or is given the path it already has, or because its own change fails.
+        When two changes would move their tracks to the same path, the one that comes
+        later in `paths` fails.
+
+        Args:
+            paths: Where the audio file of each track is now, under the key of the track.
+            keep_analysis: What becomes of the analysis of the tracks, as for `set_path`.
+                It holds for every track whose change is made.
+
+        Returns:
+            A report of the keys whose change was made and of the changes that failed. A
+            key that no track has fails with a `KeyError`. A change whose path would
+            belong to another track even if every file named in `paths` could be read
+            fails with a `DuplicatePathError`. Of the rest, a change with no usable file
+            at its path fails with the `FileNotFoundError`, `IsADirectoryError` or
+            `PermissionError` that `set_path` raises for it, and a change that only fails
+            because such a one leaves its track in the way fails with a
+            `DuplicatePathError`. So when two tracks are to swap paths and one of the
+            files is missing, the missing file is reported.
+
+            A change whose path cannot be followed to its end fails with the `OSError`
+            that `set_path` raises for it, and its track stays where it is, like one
+            that is not named in `paths`.
+
+        Raises:
+            TypeError: If `paths` is not a mapping, or has a key that is not a `str` or an
+                `int` (a `bool` is not accepted as an `int`), or a path that is not a `str`
+                or an `os.PathLike`, or if `keep_analysis` is not a `bool`. Nothing has
+                been changed when this is raised.
+        """
+        if not isinstance(paths, Mapping):
+            raise TypeError(f"paths must be a mapping from key to path, not {type(paths).__name__}")
+        if not isinstance(keep_analysis, bool):
+            raise TypeError(f"keep_analysis must be a bool, not {type(keep_analysis).__name__}")
+        batch = _read_mapping(paths)
+        # First each change on its own: it needs a track, and a file that could be read.
+        locations: dict[str | int, Path] = {}
+        file_errors: dict[str | int, OSError] = {}
+        unresolved: dict[str | int, OSError] = {}
+        for key, path in batch:
+            if key in self._tracks:
+                try:
+                    locations[key] = normalise_path(path)
+                except OSError as error:
+                    # With no path to move to, its track stays, like one that is not named.
+                    unresolved[key] = error
+                    continue
+                try:
+                    _check_file(locations[key])
+                except OSError as error:
+                    file_errors[key] = error
+        # Then the changes together, first as if every file could be read. As in
+        # `set_path`, a path that another track would have comes before the file.
+        fitting = _changes_that_fit(self._tracks, locations)
+        # A change with an unusable file is not made, so its track stays and may be in
+        # the way of others that fitted. Nothing has been changed up to here.
+        usable = {key: path for key, path in fitting.items() if key not in file_errors}
+        changes = _changes_that_fit(self._tracks, usable)
+        self._tracks.set_paths(changes)
+        if not keep_analysis:
+            for key in changes:
+                self._tracks.by_key(key).state = TrackState.PENDING
+        failed: dict[str | int, Exception] = {}
+        for key, _ in batch:
+            if key in unresolved:
+                failed[key] = unresolved[key]
+            elif key not in locations:
+                failed[key] = KeyError(key)
+            elif key in fitting and key in file_errors:
+                failed[key] = file_errors[key]
+            elif key not in changes:
+                try:
+                    self._tracks.check_path_change(key, locations[key])
+                except DuplicatePathError as error:
+                    failed[key] = error
+                else:
+                    # It lost its path to an earlier change that then had no usable file.
+                    failed[key] = file_errors[key]
+        return SetPathsReport(list(changes), failed)
+
+    def remove(self, key: str | int) -> None:
+        """Take one track out of the library. Its audio file is left alone.
+
+        The tracks that stay keep their order. Afterwards the key is free, and so is the
+        file, so either can be given to a track that is added later.
+
+        Args:
+            key: The key of the track.
+
+        Raises:
+            TypeError: If `key` is not a `str` or an `int` (a `bool` is not accepted as an
+                `int`).
+            KeyError: If no track in the library has this key.
+        """
+        validate_key(key)
+        self._tracks.remove(key)

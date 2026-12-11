@@ -43,14 +43,10 @@ The test suite is unit tests only.
 
 ## Code
 
-- **Public and internal.** Files whose names start with an underscore are internal. The public API is what can be imported without an underscore name. Changing the public API needs discussion first; please open an issue.
-- **Imports go one way.** Within the package:
-  - `library` may use `index`, `pipeline`, `assets` and `methods`;
-  - `pipeline` may use `audio` and `methods`;
-  - `methods` may use `nn` and `assets`;
-  - `nn`, `audio`, `index` and `assets` use none of the others.
+- **Public and internal.** The public API is what the package documents for its users, starting from the names at the top of the package, which `tests/test_public_api.py` pins. Everything else is internal and may change, whatever its name; a file or name that starts with an underscore is always internal. Changing the public API needs discussion first; please open an issue.
+- **Imports go one way.** Within the package, code imports only from the parts it is built on, never from the parts built on it. So a building block knows nothing about what uses it, and there are no import cycles. `tests/test_import_rules.py` holds the table of which part may use which and checks every file against it. A new dependency between parts means changing that table, which needs discussion first.
 - **MLX evaluates lazily.** Force a value only where one is needed. Avoid `.item()`, `.tolist()` and Python conditions on arrays inside loops over tracks or patches, since each one waits for the device.
-- **Speed claims need measurements.** A change described as faster comes with benchmark results, produced by the benchmark in this repository.
+- **Speed claims need measurements.** A change described as faster comes with measurements: repeated runs, with statistics, that someone else can repeat. Where the benchmark in this repository measures what the change affects, the measurements come from it.
 
 ## Commits
 

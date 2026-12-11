@@ -7,6 +7,7 @@ from typing import Self, TypeGuard, overload
 
 import mlx.core as mx
 
+from mlx_music_similarity._files import check_file
 from mlx_music_similarity.errors import (
     DuplicatePathError,
     LibraryError,
@@ -19,27 +20,6 @@ from mlx_music_similarity.library._fileformat import read_library, write_library
 from mlx_music_similarity.library._helpers import default_key, normalise_path, validate_key
 from mlx_music_similarity.library._reports import AddReport, Match, SetPathsReport
 from mlx_music_similarity.library._tracks import TrackState, TrackTable
-
-
-def _is_readable(path: Path) -> bool:
-    """Say whether the current user may read what is at `path`, without opening it."""
-    return os.access(path, os.R_OK)
-
-
-def _check_file(location: Path) -> None:
-    """Check that a track could be read from `location`, without opening anything.
-
-    Raises:
-        FileNotFoundError: If there is nothing at `location`.
-        IsADirectoryError: If `location` is a directory.
-        PermissionError: If the current user may not read the file.
-    """
-    if not location.exists():
-        raise FileNotFoundError(f"there is no file at {location}")
-    if location.is_dir():
-        raise IsADirectoryError(f"{location} is a directory, not a file")
-    if not _is_readable(location):
-        raise PermissionError(f"{location} cannot be read by the current user")
 
 
 def _is_writable(folder: Path) -> bool:
@@ -252,7 +232,7 @@ class Library:
             key = default_key(path)
         # Nothing is stored until every check has passed, so a failure needs no undoing.
         self._tracks.check_free(key, location)
-        _check_file(location)
+        check_file(location)
         self._tracks.add(key, location)
         return key
 
@@ -379,7 +359,7 @@ class Library:
             raise
         # Nothing is changed until every check has passed, so a failure needs no undoing.
         self._tracks.check_path_change(key, location)
-        _check_file(location)
+        check_file(location)
         self._tracks.set_path(key, location)
         if not keep_analysis:
             self._discard_analysis([key])
@@ -458,7 +438,7 @@ class Library:
                     unresolved[key] = error
                     continue
                 try:
-                    _check_file(locations[key])
+                    check_file(locations[key])
                 except OSError as error:
                     file_errors[key] = error
         # Then the changes together, first as if every file could be read. As in
@@ -630,7 +610,7 @@ class Library:
                 a later version of the format than this package reads.
         """
         location = _path_as_given(path)
-        _check_file(location)
+        check_file(location)
         # Opening a named pipe would wait until something opened it to write, maybe for
         # ever, and a device or a socket holds no library either, so none is opened.
         if not location.is_file():

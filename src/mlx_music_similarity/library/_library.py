@@ -511,9 +511,11 @@ class Library:
     def _attach_vector(self, key: str | int, vector: mx.array) -> None:
         """Give a track the vector that analysis found for it, and mark the track analysed.
 
-        The vector is not evaluated here. The first vector a library is given settles how
-        many values every later one must have. When an error is raised, the library is left
-        as it was.
+        The vector is kept as it is given, and as a rule it is not evaluated here. The
+        exception is a vector that fills a chunk of the vector store, or its tail: the store
+        then has MLX work out that chunk or block at once, this vector with it, so the call
+        waits for the device. The first vector a library is given settles how many values
+        every later one must have. When an error is raised, the library is left as it was.
 
         Args:
             key: The key of the track. Its type is not checked.

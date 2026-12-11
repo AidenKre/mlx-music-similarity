@@ -2,6 +2,7 @@
 
 from bisect import bisect_right
 from collections.abc import Sequence
+from typing import Self
 
 import mlx.core as mx
 
@@ -23,9 +24,10 @@ class VectorStore:
     it is. Dead rows are only cleared out by `compact`, which is also the only thing that
     gives a vector another row.
 
-    Only `compact` and `work_out_block_norms` wait for the device. Everywhere else a vector
-    is checked by its shape alone, and blocks and lengths are computations that MLX carries
-    out when their values are first needed.
+    An add waits for the device only when it fills a chunk or the tail: the chunk or the
+    block is then worked out at once, with its lengths, so that the single vectors it was
+    made from are let go. `compact` and `work_out_block_norms` wait too. A loose vector is
+    kept as it was given.
     """
 
     def __init__(self, dimension: int, tail_threshold: int = 8192, tail_chunk: int = 256) -> None:
@@ -55,6 +57,33 @@ class VectorStore:
         # is dropped by writing one of them and all the flags can be read out in one copy.
         self._live = bytearray()
         self._dead = 0
+
+    @classmethod
+    def from_block(cls, block: mx.array) -> Self:
+        """Start a store from vectors that are one array already, as when a file is loaded.
+
+        Line 0 of the array gets row 0, and so on. The array is kept as the store's one
+        block: it is not copied or evaluated, and nothing is done once per vector. An
+        array without lines gives a store without rows or blocks.
+
+        Args:
+            block: A float32 array with one vector per line. How many values a line has
+                is the dimension of the store.
+
+        Raises:
+            ValueError: If `block` is not two-dimensional.
+        """
+        if block.ndim != 2:
+            raise ValueError(
+                f"a block has one vector per line, but this array has the shape {block.shape}"
+            )
+        count, dimension = block.shape
+        store = cls(dimension)
+        if count:
+            store._rows = count
+            store._live = bytearray(b"\x01") * count
+            store._append_block(block, _norms(block))
+        return store
 
     def __len__(self) -> int:
         """Count the rows, in the blocks and the tail together."""
@@ -88,6 +117,9 @@ class VectorStore:
     def add(self, vector: mx.array) -> int:
         """Store a vector under the next row, and return that row.
 
+        When an error is raised, or the work that MLX does for a full chunk or a full tail
+        is interrupted, the store is left as it was, and the vector can be added again.
+
         Args:
             vector: A float32 array of `dimension` values. It is kept as given, not copied.
 
@@ -99,20 +131,32 @@ class VectorStore:
                 f"a vector here has {self._dimension} values, "
                 f"but this array has the shape {vector.shape}"
             )
+        fills_chunk = len(self._loose) + 1 == self._tail_chunk
+        fills_tail = self.tail_size + 1 == self._tail_threshold
+        if fills_chunk or fills_tail:
+            # Working out the chunk or the block that this vector completes is where an add
+            # waits for the device, so where an error or an interrupt shows. It comes before
+            # anything of the store is changed: a row counted first would be left behind
+            # by it, live and outside every chunk.
+            full = mx.stack([*self._loose, vector])
+            norms = _norms(full)
+            if fills_tail:
+                full = _joined([*self._chunks, full])
+                norms = _joined([*self._chunk_norms, norms])
+            _work_out(full, norms)
         row = self._rows
-        self._loose.append(vector)
-        self._stacked_loose = None
         self._live.append(1)
         self._rows += 1
-        if len(self._loose) == self._tail_chunk:
-            chunk = mx.stack(self._loose)
-            self._chunks.append(chunk)
-            self._chunk_norms.append(_norms(chunk))
-            self._loose.clear()
-        if self.tail_size == self._tail_threshold:
-            arrays, norms = self._tail_parts()
+        self._stacked_loose = None
+        if fills_tail:
             self._clear_tail()
-            self._append_block(_joined(arrays), _joined(norms))
+            self._append_block(full, norms)
+        elif fills_chunk:
+            self._chunks.append(full)
+            self._chunk_norms.append(norms)
+            self._loose.clear()
+        else:
+            self._loose.append(vector)
         return row
 
     def vector(self, row: int) -> mx.array:
@@ -291,6 +335,17 @@ class VectorStore:
         """Raise `IndexError` unless a vector has been stored under `row`."""
         if not 0 <= row < self._rows:
             raise IndexError(f"there is no row {row} among {self._rows} rows")
+
+
+def _work_out(vectors: mx.array, norms: mx.array) -> None:
+    """Have MLX carry out the stacking of a chunk or a block, and its lengths, now.
+
+    While a stacking is only a computation to come, every array that goes into it is kept
+    alive behind it. Each vector given to a store is an array of its own, and MLX can hold
+    only so many arrays at once (499,000 on an Apple M4 Pro), far fewer than a store has to
+    take. Carried out, the stacking is one array and the ones it was made from are let go.
+    """
+    mx.eval(vectors, norms)
 
 
 def _joined(parts: list[mx.array]) -> mx.array:

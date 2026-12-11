@@ -12,12 +12,11 @@ from mlx_music_similarity import Library
 
 
 @pytest.fixture(autouse=True)
-def music(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Work in a folder that holds three files and a folder."""
+def music(tmp_path: Path) -> None:
+    """Put three files and a folder in the working folder."""
     for name in ["held.flac", "new.flac", "other.flac"]:
         (tmp_path / name).touch()
     (tmp_path / "albums").mkdir()
-    monkeypatch.chdir(tmp_path)
 
 
 @pytest.fixture

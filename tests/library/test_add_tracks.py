@@ -12,14 +12,16 @@ import pytest
 
 from mlx_music_similarity import AddReport, DuplicateKeyError, DuplicatePathError, Library
 
+# The types of the helpers that the conftest files hand out.
+type Kinds = Callable[[AddReport], dict[str | int, type[Exception]]]
+
 
 @pytest.fixture(autouse=True)
-def music(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Work in a folder that holds three files and a folder. There is no `missing.flac` in it."""
+def music(tmp_path: Path) -> None:
+    """Put three files and a folder in the working folder. There is no `missing.flac` in it."""
     for name in ["held.flac", "new.flac", "other.flac"]:
         (tmp_path / name).touch()
     (tmp_path / "albums").mkdir()
-    monkeypatch.chdir(tmp_path)
 
 
 @pytest.fixture
@@ -30,14 +32,9 @@ def lib() -> Library:
     return library
 
 
-def tracks(lib: Library) -> list[tuple[str | int, Path]]:
+def keys_and_paths(lib: Library) -> list[tuple[str | int, Path]]:
     """Return the key and path of each track the library holds, read from its table."""
     return [(track.key, track.path) for track in lib._tracks]
-
-
-def kinds(report: AddReport) -> dict[str | int, type[Exception]]:
-    """Return the type of each error in the report, under the key it is recorded for."""
-    return {key: type(error) for key, error in report.failed.items()}
 
 
 def test_returns_an_add_report(lib: Library) -> None:
@@ -47,7 +44,7 @@ def test_returns_an_add_report(lib: Library) -> None:
 def test_iterable_of_paths_adds_each_track_under_its_path_as_passed() -> None:
     lib = Library()
     lib.add_tracks(["new.flac", Path("albums/../other.flac")])
-    assert tracks(lib) == [
+    assert keys_and_paths(lib) == [
         ("new.flac", Path("new.flac").resolve()),
         ("albums/../other.flac", Path("other.flac").resolve()),
     ]
@@ -56,7 +53,7 @@ def test_iterable_of_paths_adds_each_track_under_its_path_as_passed() -> None:
 def test_iterator_of_paths_is_accepted() -> None:
     lib = Library()
     lib.add_tracks(iter(["new.flac", "other.flac"]))
-    assert tracks(lib) == [
+    assert keys_and_paths(lib) == [
         ("new.flac", Path("new.flac").resolve()),
         ("other.flac", Path("other.flac").resolve()),
     ]
@@ -66,7 +63,7 @@ def test_mapping_adds_each_path_under_its_key() -> None:
     lib = Library()
     batch: dict[str | int, str | Path] = {"song-43": "new.flac", 44: Path("other.flac")}
     lib.add_tracks(batch)
-    assert tracks(lib) == [
+    assert keys_and_paths(lib) == [
         ("song-43", Path("new.flac").resolve()),
         (44, Path("other.flac").resolve()),
     ]
@@ -75,7 +72,7 @@ def test_mapping_adds_each_path_under_its_key() -> None:
 def test_mapping_that_is_not_a_dict_is_accepted() -> None:
     lib = Library()
     lib.add_tracks(MappingProxyType({"song-43": "new.flac"}))
-    assert tracks(lib) == [("song-43", Path("new.flac").resolve())]
+    assert keys_and_paths(lib) == [("song-43", Path("new.flac").resolve())]
 
 
 def test_added_lists_the_keys_of_an_iterable_in_input_order(lib: Library) -> None:
@@ -105,26 +102,28 @@ def test_failed_is_empty_when_every_track_is_added(lib: Library) -> None:
     ids=["duplicate key", "duplicate path", "missing file", "directory"],
 )
 def test_failed_maps_the_given_key_to_the_error_add_track_raises(
-    lib: Library, path: str, key: str, error: type[Exception]
+    lib: Library, path: str, key: str, error: type[Exception], kinds: Kinds
 ) -> None:
     report = lib.add_tracks({key: path})
     assert kinds(report) == {key: error}
 
 
 def test_failed_maps_the_given_key_to_permission_error_for_an_unreadable_file(
-    lib: Library, make_every_file_unreadable: Callable[[], None]
+    lib: Library, make_every_file_unreadable: Callable[[], None], kinds: Kinds
 ) -> None:
     make_every_file_unreadable()
     report = lib.add_tracks({"new": "new.flac"})
     assert kinds(report) == {"new": PermissionError}
 
 
-def test_failed_maps_the_path_as_passed_when_no_key_is_given(lib: Library) -> None:
+def test_failed_maps_the_path_as_passed_when_no_key_is_given(lib: Library, kinds: Kinds) -> None:
     report = lib.add_tracks(["albums/../missing.flac"])
     assert kinds(report) == {"albums/../missing.flac": FileNotFoundError}
 
 
-def test_failed_maps_the_text_of_a_path_object_when_no_key_is_given(lib: Library) -> None:
+def test_failed_maps_the_text_of_a_path_object_when_no_key_is_given(
+    lib: Library, kinds: Kinds
+) -> None:
     report = lib.add_tracks([Path("missing.flac")])
     assert kinds(report) == {"missing.flac": FileNotFoundError}
 
@@ -161,7 +160,7 @@ def test_added_lists_the_valid_tracks_when_others_fail(lib: Library) -> None:
 
 def test_valid_tracks_are_in_the_library_when_others_fail(lib: Library) -> None:
     lib.add_tracks(["missing.flac", "new.flac", "albums", "other.flac"])
-    assert tracks(lib) == [
+    assert keys_and_paths(lib) == [
         ("held", Path("held.flac").resolve()),
         ("new.flac", Path("new.flac").resolve()),
         ("other.flac", Path("other.flac").resolve()),
@@ -181,17 +180,21 @@ class Titled:
         return "titled"
 
 
-def test_key_that_fails_twice_in_a_batch_keeps_the_later_error(lib: Library) -> None:
+def test_key_that_fails_twice_in_a_batch_keeps_the_later_error(lib: Library, kinds: Kinds) -> None:
     report = lib.add_tracks([Titled("missing.flac"), Titled("albums")])
     assert kinds(report) == {"titled": IsADirectoryError}
 
 
-def test_key_repeated_in_a_batch_is_added_once_then_fails_as_duplicate_key(lib: Library) -> None:
+def test_key_repeated_in_a_batch_is_added_once_then_fails_as_duplicate_key(
+    lib: Library, kinds: Kinds
+) -> None:
     report = lib.add_tracks(["new.flac", "new.flac"])
     assert (report.added, kinds(report)) == (["new.flac"], {"new.flac": DuplicateKeyError})
 
 
-def test_path_repeated_in_a_batch_is_added_once_then_fails_as_duplicate_path(lib: Library) -> None:
+def test_path_repeated_in_a_batch_is_added_once_then_fails_as_duplicate_path(
+    lib: Library, kinds: Kinds
+) -> None:
     report = lib.add_tracks({"first": "new.flac", "second": "albums/../new.flac"})
     assert (report.added, kinds(report)) == (["first"], {"second": DuplicatePathError})
 
@@ -228,18 +231,18 @@ def test_malformed_call_raises_type_error(lib: Library, batch: Any) -> None:
 
 @pytest.mark.parametrize("batch", MALFORMED)
 def test_malformed_call_adds_nothing(lib: Library, batch: Any) -> None:
-    before = tracks(lib)
+    before = keys_and_paths(lib)
     with pytest.raises(TypeError):
         lib.add_tracks(batch)
-    assert tracks(lib) == before
+    assert keys_and_paths(lib) == before
 
 
 def test_iterator_is_read_to_its_end_before_anything_is_added(lib: Library) -> None:
-    before = tracks(lib)
+    before = keys_and_paths(lib)
     paths: Iterator[Any] = iter(["new.flac", 7])
     with pytest.raises(TypeError):
         lib.add_tracks(paths)
-    assert tracks(lib) == before
+    assert keys_and_paths(lib) == before
 
 
 @pytest.mark.parametrize("name", ["added", "failed"])

@@ -13,11 +13,12 @@ from .errors import (
     NotAnalyzedError,
 )
 from .library._library import Library
-from .library._reports import AddReport, Match, SetPathsReport
+from .library._reports import AddReport, AnalyzeReport, Match, SetPathsReport
 
 __all__ = [
     "AddReport",
     "AnalysisError",
+    "AnalyzeReport",
     "AudioDecodeError",
     "DuplicateKeyError",
     "DuplicatePathError",

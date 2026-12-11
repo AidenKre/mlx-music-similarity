@@ -14,14 +14,17 @@ import pytest
 from mlx_music_similarity import DuplicatePathError, Library, SetPathsReport
 from mlx_music_similarity.library._tracks import TrackState
 
+# The types of the helpers that the conftest files hand out.
+type Tracks = Callable[[Library], list[tuple[str | int, Path, TrackState]]]
+type Kinds = Callable[[SetPathsReport], dict[str | int, type[Exception]]]
+
 
 @pytest.fixture(autouse=True)
-def music(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Work in a folder that holds six files and a folder. There is no `missing.flac` in it."""
+def music(tmp_path: Path) -> None:
+    """Put six files and a folder in the working folder. There is no `missing.flac` in it."""
     for name in ["a.flac", "b.flac", "c.flac", "d.flac", "free.flac", "spare.flac"]:
         (tmp_path / name).touch()
     (tmp_path / "albums").mkdir()
-    monkeypatch.chdir(tmp_path)
 
 
 @pytest.fixture
@@ -34,7 +37,7 @@ def lib() -> Library:
     library = Library()
     for key in ["a", "b", "c", "d"]:
         library.add_track(f"{key}.flac", key=key)
-    # Stand in for analysis, which nothing public can do yet.
+    # Stand in for analysis, which these tests have no need to run.
     library._attach_vector("b", mx.array([1.0, 0.0, 0.0]))
     return library
 
@@ -43,16 +46,6 @@ def files(lib: Library) -> dict[str | int, str]:
     """Return the file of each track, as its stored path is written from the temporary folder."""
     here = Path.cwd().resolve()
     return {key: lib.get_path(key).relative_to(here).as_posix() for key in lib}
-
-
-def tracks(lib: Library) -> list[tuple[str | int, Path, TrackState]]:
-    """Return what the library holds, read from its table: nothing public lists the states."""
-    return [(track.key, track.path, track.state) for track in lib._tracks]
-
-
-def kinds(report: SetPathsReport) -> dict[str | int, type[Exception]]:
-    """Return the type of each error in the report, under the key it is recorded for."""
-    return {key: type(error) for key, error in report.failed.items()}
 
 
 def test_returns_a_set_paths_report(lib: Library) -> None:
@@ -161,12 +154,14 @@ def test_setting_the_path_it_already_has_makes_an_analysed_track_pending(lib: Li
     assert list(lib.pending()) == ["a", "b", "c", "d"]
 
 
-def test_unknown_key_fails_with_key_error(lib: Library) -> None:
+def test_unknown_key_fails_with_key_error(lib: Library, kinds: Kinds) -> None:
     report = lib.set_paths({"absent": "free.flac"})
     assert (report.updated, kinds(report)) == ([], {"absent": KeyError})
 
 
-def test_unknown_key_aiming_at_the_path_of_a_track_fails_with_key_error(lib: Library) -> None:
+def test_unknown_key_aiming_at_the_path_of_a_track_fails_with_key_error(
+    lib: Library, kinds: Kinds
+) -> None:
     report = lib.set_paths({"absent": "a.flac"})
     assert kinds(report) == {"absent": KeyError}
 
@@ -177,14 +172,14 @@ def test_unknown_key_aiming_at_the_path_of_a_track_fails_with_key_error(lib: Lib
     ids=["missing file", "directory"],
 )
 def test_path_that_is_not_a_file_fails_with_the_error_set_path_raises(
-    lib: Library, path: str, error: type[Exception]
+    lib: Library, path: str, error: type[Exception], kinds: Kinds
 ) -> None:
     report = lib.set_paths({"a": path})
     assert (report.updated, kinds(report)) == ([], {"a": error})
 
 
 def test_unreadable_file_fails_with_permission_error(
-    lib: Library, make_every_file_unreadable: Callable[[], None]
+    lib: Library, make_every_file_unreadable: Callable[[], None], kinds: Kinds
 ) -> None:
     make_every_file_unreadable()
     report = lib.set_paths({"a": "free.flac"})
@@ -208,7 +203,7 @@ def test_path_that_cannot_be_resolved_fails_and_the_updates_around_it_are_applie
 
 @UNRESOLVABLE
 def test_path_that_cannot_be_resolved_leaves_an_analysed_track_as_it_was(
-    lib: Library, path: str
+    lib: Library, path: str, tracks: Tracks
 ) -> None:
     Path("loop.flac").symlink_to("loop.flac")
     before = tracks(lib)
@@ -218,7 +213,7 @@ def test_path_that_cannot_be_resolved_leaves_an_analysed_track_as_it_was(
 
 @UNRESOLVABLE
 def test_update_aiming_at_the_path_of_a_track_whose_new_path_cannot_be_resolved_fails_too(
-    lib: Library, path: str
+    lib: Library, path: str, kinds: Kinds
 ) -> None:
     Path("loop.flac").symlink_to("loop.flac")
     report = lib.set_paths({"a": "b.flac", "b": path})
@@ -252,7 +247,7 @@ def test_updated_lists_the_valid_updates_when_others_fail(lib: Library) -> None:
     assert lib.set_paths(MIXED).updated == ["c", "d"]
 
 
-def test_failed_maps_each_failed_key_to_its_error(lib: Library) -> None:
+def test_failed_maps_each_failed_key_to_its_error(lib: Library, kinds: Kinds) -> None:
     assert kinds(lib.set_paths(MIXED)) == {
         "a": FileNotFoundError,
         "absent": KeyError,
@@ -266,7 +261,7 @@ def test_valid_updates_are_applied_when_others_fail(lib: Library) -> None:
 
 
 def test_failed_updates_leave_their_tracks_as_they_were_when_others_are_applied(
-    lib: Library,
+    lib: Library, tracks: Tracks
 ) -> None:
     before = tracks(lib)
     lib.set_paths(MIXED)
@@ -278,14 +273,16 @@ def test_failed_updates_leave_their_tracks_as_they_were_when_others_are_applied(
     ["missing.flac", "albums", "d.flac"],
     ids=["missing file", "directory", "path of another track"],
 )
-def test_failed_update_leaves_an_analysed_track_as_it_was(lib: Library, path: str) -> None:
+def test_failed_update_leaves_an_analysed_track_as_it_was(
+    lib: Library, path: str, tracks: Tracks
+) -> None:
     before = tracks(lib)
     report = lib.set_paths({"b": path})
     assert (list(report.failed), tracks(lib)) == (["b"], before)
 
 
 def test_unreadable_file_leaves_an_analysed_track_as_it_was(
-    lib: Library, make_every_file_unreadable: Callable[[], None]
+    lib: Library, make_every_file_unreadable: Callable[[], None], tracks: Tracks
 ) -> None:
     before = tracks(lib)
     make_every_file_unreadable()
@@ -293,7 +290,7 @@ def test_unreadable_file_leaves_an_analysed_track_as_it_was(
     assert tracks(lib) == before
 
 
-def test_unknown_key_is_not_added_to_the_library(lib: Library) -> None:
+def test_unknown_key_is_not_added_to_the_library(lib: Library, tracks: Tracks) -> None:
     before = tracks(lib)
     lib.set_paths({"absent": "free.flac"})
     assert tracks(lib) == before
@@ -376,19 +373,21 @@ def test_path_left_by_the_tail_of_a_chain_is_free(lib: Library) -> None:
     ids=["a first", "c first"],
 )
 def test_of_two_updates_aiming_at_one_path_the_earlier_is_applied(
-    lib: Library, order: list[str], winner: str, loser: str
+    lib: Library, order: list[str], winner: str, loser: str, kinds: Kinds
 ) -> None:
     report = lib.set_paths({key: "free.flac" for key in order})
     assert (report.updated, kinds(report)) == ([winner], {loser: DuplicatePathError})
     assert (files(lib)[winner], files(lib)[loser]) == ("free.flac", f"{loser}.flac")
 
 
-def test_two_spellings_of_one_path_collide(lib: Library) -> None:
+def test_two_spellings_of_one_path_collide(lib: Library, kinds: Kinds) -> None:
     report = lib.set_paths({"a": "free.flac", "c": "albums/../free.flac"})
     assert (report.updated, kinds(report)) == (["a"], {"c": DuplicatePathError})
 
 
-def test_of_three_updates_aiming_at_one_path_only_the_first_is_applied(lib: Library) -> None:
+def test_of_three_updates_aiming_at_one_path_only_the_first_is_applied(
+    lib: Library, kinds: Kinds
+) -> None:
     report = lib.set_paths({"c": "free.flac", "a": "free.flac", "b": "free.flac"})
     assert (report.updated, kinds(report)) == (
         ["c"],
@@ -396,32 +395,40 @@ def test_of_three_updates_aiming_at_one_path_only_the_first_is_applied(lib: Libr
     )
 
 
-def test_of_two_updates_aiming_at_a_path_being_left_the_earlier_is_applied(lib: Library) -> None:
+def test_of_two_updates_aiming_at_a_path_being_left_the_earlier_is_applied(
+    lib: Library, kinds: Kinds
+) -> None:
     report = lib.set_paths({"c": "free.flac", "b": "c.flac", "a": "c.flac"})
     assert (report.updated, kinds(report)) == (["c", "b"], {"a": DuplicatePathError})
     assert files(lib) == {"a": "a.flac", "b": "c.flac", "c": "free.flac", "d": "d.flac"}
 
 
-def test_loser_of_a_collision_leaves_its_analysed_track_as_it_was(lib: Library) -> None:
+def test_loser_of_a_collision_leaves_its_analysed_track_as_it_was(
+    lib: Library, tracks: Tracks
+) -> None:
     before = tracks(lib)
     lib.set_paths({"a": "free.flac", "b": "free.flac"})
     assert tracks(lib)[1] == before[1]
 
 
-def test_update_aiming_at_the_path_of_a_track_that_is_not_moved_fails(lib: Library) -> None:
+def test_update_aiming_at_the_path_of_a_track_that_is_not_moved_fails(
+    lib: Library, kinds: Kinds
+) -> None:
     report = lib.set_paths({"a": "d.flac", "c": "free.flac"})
     assert (report.updated, kinds(report)) == (["c"], {"a": DuplicatePathError})
     assert files(lib) == {"a": "a.flac", "b": "b.flac", "c": "free.flac", "d": "d.flac"}
 
 
-def test_another_spelling_of_the_path_of_a_track_that_is_not_moved_fails(lib: Library) -> None:
+def test_another_spelling_of_the_path_of_a_track_that_is_not_moved_fails(
+    lib: Library, kinds: Kinds
+) -> None:
     report = lib.set_paths({"a": "albums/../d.flac"})
     assert kinds(report) == {"a": DuplicatePathError}
 
 
 @pytest.mark.parametrize("order", [["a", "b"], ["b", "a"]], ids=["given first", "given last"])
 def test_update_aiming_at_the_path_of_a_track_set_to_its_own_path_fails(
-    lib: Library, order: list[str]
+    lib: Library, order: list[str], kinds: Kinds
 ) -> None:
     wanted = {"a": "b.flac", "b": "b.flac"}
     report = lib.set_paths({key: wanted[key] for key in order})
@@ -429,7 +436,7 @@ def test_update_aiming_at_the_path_of_a_track_set_to_its_own_path_fails(
 
 
 def test_update_aiming_at_the_path_of_a_track_whose_own_update_fails_fails_too(
-    lib: Library,
+    lib: Library, kinds: Kinds
 ) -> None:
     report = lib.set_paths({"a": "b.flac", "b": "missing.flac"})
     assert (report.updated, kinds(report)) == (
@@ -438,7 +445,9 @@ def test_update_aiming_at_the_path_of_a_track_whose_own_update_fails_fails_too(
     )
 
 
-def test_swap_fails_whole_when_the_file_of_one_half_is_missing(lib: Library) -> None:
+def test_swap_fails_whole_when_the_file_of_one_half_is_missing(
+    lib: Library, tracks: Tracks
+) -> None:
     before = tracks(lib)
     Path("a.flac").unlink()
     report = lib.set_paths({"a": "b.flac", "b": "a.flac"})
@@ -451,7 +460,7 @@ def test_swap_fails_whole_when_the_file_of_one_half_is_missing(lib: Library) -> 
     ids=["tail first", "head first", "middle first"],
 )
 def test_chain_that_ends_at_the_path_of_a_track_that_is_not_moved_fails_whole(
-    lib: Library, order: list[str]
+    lib: Library, order: list[str], kinds: Kinds, tracks: Tracks
 ) -> None:
     before = tracks(lib)
     chain = {"a": "b.flac", "b": "c.flac", "c": "d.flac"}
@@ -460,7 +469,7 @@ def test_chain_that_ends_at_the_path_of_a_track_that_is_not_moved_fails_whole(
     assert tracks(lib) == before
 
 
-def test_chain_fails_up_to_the_update_whose_file_is_missing(lib: Library) -> None:
+def test_chain_fails_up_to_the_update_whose_file_is_missing(lib: Library, kinds: Kinds) -> None:
     report = lib.set_paths({"a": "b.flac", "b": "c.flac", "c": "missing.flac", "d": "free.flac"})
     assert (report.updated, kinds(report)) == (
         ["d"],
@@ -468,20 +477,24 @@ def test_chain_fails_up_to_the_update_whose_file_is_missing(lib: Library) -> Non
     )
 
 
-def test_round_of_three_fails_whole_when_the_file_of_one_of_them_is_missing(lib: Library) -> None:
+def test_round_of_three_fails_whole_when_the_file_of_one_of_them_is_missing(
+    lib: Library, tracks: Tracks
+) -> None:
     before = tracks(lib)
     Path("a.flac").unlink()
     report = lib.set_paths({"a": "b.flac", "b": "c.flac", "c": "a.flac"})
     assert (report.updated, list(report.failed), tracks(lib)) == ([], ["a", "b", "c"], before)
 
 
-def test_swap_with_a_missing_file_reports_the_missing_file(lib: Library) -> None:
+def test_swap_with_a_missing_file_reports_the_missing_file(lib: Library, kinds: Kinds) -> None:
     Path("a.flac").unlink()
     report = lib.set_paths({"a": "b.flac", "b": "a.flac"})
     assert kinds(report) == {"a": DuplicatePathError, "b": FileNotFoundError}
 
 
-def test_round_of_three_with_a_missing_file_reports_the_missing_file(lib: Library) -> None:
+def test_round_of_three_with_a_missing_file_reports_the_missing_file(
+    lib: Library, kinds: Kinds
+) -> None:
     Path("a.flac").unlink()
     report = lib.set_paths({"a": "b.flac", "b": "c.flac", "c": "a.flac"})
     assert kinds(report) == {
@@ -491,7 +504,7 @@ def test_round_of_three_with_a_missing_file_reports_the_missing_file(lib: Librar
     }
 
 
-def test_round_of_three_with_two_missing_files_reports_both(lib: Library) -> None:
+def test_round_of_three_with_two_missing_files_reports_both(lib: Library, kinds: Kinds) -> None:
     Path("b.flac").unlink()
     Path("c.flac").unlink()
     report = lib.set_paths({"a": "b.flac", "b": "c.flac", "c": "a.flac"})
@@ -503,7 +516,7 @@ def test_round_of_three_with_two_missing_files_reports_both(lib: Library) -> Non
 
 
 def test_swap_of_unreadable_files_reports_each_as_unreadable(
-    lib: Library, make_every_file_unreadable: Callable[[], None]
+    lib: Library, make_every_file_unreadable: Callable[[], None], kinds: Kinds
 ) -> None:
     make_every_file_unreadable()
     report = lib.set_paths({"a": "b.flac", "b": "a.flac"})
@@ -511,19 +524,21 @@ def test_swap_of_unreadable_files_reports_each_as_unreadable(
 
 
 def test_missing_file_at_a_path_whose_track_cannot_move_away_is_a_duplicate_path(
-    lib: Library,
+    lib: Library, kinds: Kinds
 ) -> None:
     Path("b.flac").unlink()
     report = lib.set_paths({"a": "b.flac", "b": "d.flac"})
     assert kinds(report) == {"a": DuplicatePathError, "b": DuplicatePathError}
 
 
-def test_two_updates_aiming_at_one_missing_file_both_report_it(lib: Library) -> None:
+def test_two_updates_aiming_at_one_missing_file_both_report_it(lib: Library, kinds: Kinds) -> None:
     report = lib.set_paths({"a": "missing.flac", "b": "missing.flac"})
     assert kinds(report) == {"a": FileNotFoundError, "b": FileNotFoundError}
 
 
-def test_update_aiming_at_the_path_of_the_loser_of_a_collision_fails(lib: Library) -> None:
+def test_update_aiming_at_the_path_of_the_loser_of_a_collision_fails(
+    lib: Library, kinds: Kinds
+) -> None:
     report = lib.set_paths({"a": "free.flac", "b": "free.flac", "c": "b.flac"})
     assert (report.updated, kinds(report)) == (
         ["a"],
@@ -532,19 +547,25 @@ def test_update_aiming_at_the_path_of_the_loser_of_a_collision_fails(lib: Librar
     assert files(lib) == {"a": "free.flac", "b": "b.flac", "c": "c.flac", "d": "d.flac"}
 
 
-def test_update_aiming_at_the_path_of_the_winner_of_a_collision_is_applied(lib: Library) -> None:
+def test_update_aiming_at_the_path_of_the_winner_of_a_collision_is_applied(
+    lib: Library, kinds: Kinds
+) -> None:
     report = lib.set_paths({"a": "free.flac", "b": "free.flac", "c": "a.flac"})
     assert (report.updated, kinds(report)) == (["a", "c"], {"b": DuplicatePathError})
     assert files(lib) == {"a": "free.flac", "b": "b.flac", "c": "a.flac", "d": "d.flac"}
 
 
-def test_later_update_aiming_into_a_round_fails_and_the_round_is_applied(lib: Library) -> None:
+def test_later_update_aiming_into_a_round_fails_and_the_round_is_applied(
+    lib: Library, kinds: Kinds
+) -> None:
     report = lib.set_paths({"a": "b.flac", "b": "c.flac", "c": "a.flac", "d": "a.flac"})
     assert (report.updated, kinds(report)) == (["a", "b", "c"], {"d": DuplicatePathError})
     assert files(lib) == {"a": "b.flac", "b": "c.flac", "c": "a.flac", "d": "d.flac"}
 
 
-def test_earlier_update_aiming_into_a_round_makes_the_round_fail_with_it(lib: Library) -> None:
+def test_earlier_update_aiming_into_a_round_makes_the_round_fail_with_it(
+    lib: Library, kinds: Kinds, tracks: Tracks
+) -> None:
     before = tracks(lib)
     report = lib.set_paths({"d": "a.flac", "a": "b.flac", "b": "c.flac", "c": "a.flac"})
     assert (report.updated, kinds(report)) == (
@@ -554,14 +575,16 @@ def test_earlier_update_aiming_into_a_round_makes_the_round_fail_with_it(lib: Li
     assert tracks(lib) == before
 
 
-def test_path_of_a_track_that_is_not_moved_is_reported_before_a_missing_file(lib: Library) -> None:
+def test_path_of_a_track_that_is_not_moved_is_reported_before_a_missing_file(
+    lib: Library, kinds: Kinds
+) -> None:
     Path("d.flac").unlink()
     report = lib.set_paths({"a": "d.flac"})
     assert kinds(report) == {"a": DuplicatePathError}
 
 
 def test_missing_file_is_reported_when_the_track_that_had_the_path_moves_away(
-    lib: Library,
+    lib: Library, kinds: Kinds
 ) -> None:
     Path("b.flac").unlink()
     report = lib.set_paths({"a": "b.flac", "b": "free.flac"})
@@ -569,7 +592,7 @@ def test_missing_file_is_reported_when_the_track_that_had_the_path_moves_away(
 
 
 def test_update_whose_file_is_missing_does_not_keep_a_later_one_from_another_path(
-    lib: Library,
+    lib: Library, kinds: Kinds
 ) -> None:
     report = lib.set_paths({"a": "missing.flac", "c": "free.flac"})
     assert (report.updated, kinds(report)) == (["c"], {"a": FileNotFoundError})
@@ -608,7 +631,7 @@ def test_malformed_paths_raise_type_error(lib: Library, paths: Any) -> None:
 
 
 @pytest.mark.parametrize("paths", MALFORMED)
-def test_malformed_paths_change_nothing(lib: Library, paths: Any) -> None:
+def test_malformed_paths_change_nothing(lib: Library, paths: Any, tracks: Tracks) -> None:
     before = tracks(lib)
     with pytest.raises(TypeError):
         lib.set_paths(paths)
@@ -624,7 +647,9 @@ def test_keep_analysis_that_is_not_a_bool_raises_type_error(
 
 
 @pytest.mark.parametrize("keep_analysis", [1, 0, "yes", None], ids=["1", "0", "str", "None"])
-def test_keep_analysis_that_is_not_a_bool_changes_nothing(lib: Library, keep_analysis: Any) -> None:
+def test_keep_analysis_that_is_not_a_bool_changes_nothing(
+    lib: Library, keep_analysis: Any, tracks: Tracks
+) -> None:
     before = tracks(lib)
     with pytest.raises(TypeError):
         lib.set_paths({"b": "free.flac"}, keep_analysis=keep_analysis)

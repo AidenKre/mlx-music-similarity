@@ -13,14 +13,16 @@ import pytest
 from mlx_music_similarity import DuplicatePathError, Library
 from mlx_music_similarity.library._tracks import TrackState
 
+# The types of the helpers that the conftest files hand out.
+type Tracks = Callable[[Library], list[tuple[str | int, Path, TrackState]]]
+
 
 @pytest.fixture(autouse=True)
-def music(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Work in a folder that holds four files and a folder. There is no `missing.flac` in it."""
+def music(tmp_path: Path) -> None:
+    """Put four files and a folder in the working folder. There is no `missing.flac` in it."""
     for name in ["held.flac", "new.flac", "other.flac", "last.flac"]:
         (tmp_path / name).touch()
     (tmp_path / "albums").mkdir()
-    monkeypatch.chdir(tmp_path)
 
 
 @pytest.fixture
@@ -33,14 +35,9 @@ def lib() -> Library:
     library.add_track("other.flac", key="zebra")
     library.add_track("held.flac", key=1)
     library.add_track("last.flac", key="apple")
-    # Stand in for analysis, which nothing public can do yet.
+    # Stand in for analysis, which these tests have no need to run.
     library._attach_vector(1, mx.array([1.0, 0.0, 0.0]))
     return library
-
-
-def tracks(lib: Library) -> list[tuple[str | int, Path, TrackState]]:
-    """Return what the library holds, read from its table: nothing public lists the states."""
-    return [(track.key, track.path, track.state) for track in lib._tracks]
 
 
 def test_stored_path_becomes_the_new_one(lib: Library, tmp_path: Path) -> None:
@@ -279,7 +276,7 @@ def test_directory_is_reported_before_unreadable_file(
     ],
 )
 def test_rejected_path_leaves_the_library_unchanged(
-    lib: Library, key: Any, path: Any, keep_analysis: Any, error: type[Exception]
+    lib: Library, key: Any, path: Any, keep_analysis: Any, error: type[Exception], tracks: Tracks
 ) -> None:
     before = tracks(lib)
     with pytest.raises(error):
@@ -288,7 +285,7 @@ def test_rejected_path_leaves_the_library_unchanged(
 
 
 def test_unreadable_file_leaves_the_library_unchanged(
-    lib: Library, make_every_file_unreadable: Callable[[], None]
+    lib: Library, make_every_file_unreadable: Callable[[], None], tracks: Tracks
 ) -> None:
     before = tracks(lib)
     make_every_file_unreadable()

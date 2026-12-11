@@ -1,8 +1,8 @@
 """What becomes of a track's vector when the track is removed or pointed at another file.
 
-Nothing public can analyse a track yet, so the tests give tracks their vectors through the
-library's internal method for that. Every test runs inside a temporary folder, so the paths
-here are written relative to it.
+No track is analysed here. The tests want to choose the vectors, so they give tracks their
+vectors through the library's internal method for that. Every test runs inside a temporary
+folder, so the paths here are written relative to it.
 
 Whether the vector store was compacted cannot be seen from outside the library. The tests
 that need to know read the library's private store and count its rows, dead ones included.
@@ -17,10 +17,15 @@ import pytest
 
 from mlx_music_similarity import DuplicatePathError, Library, Match, NotAnalyzedError
 from mlx_music_similarity.index._store import VectorStore
-from mlx_music_similarity.library._tracks import TrackState
 
-# A score is worked out in float32, whose rounding is more than ten times finer than this.
-TOLERANCE = 1e-6
+# The types of the helpers that the conftest files hand out.
+type LibraryOf = Callable[[Iterable[str | int]], Library]
+type Attach = Callable[[Library, Mapping[str | int, list[float]]], None]
+type KeysOf = Callable[[list[Match]], list[str | int]]
+type CheckMatches = Callable[[list[Match], list[str | int], list[float]], None]
+type StoredRows = Callable[[Library], int]
+type CheckBookkeeping = Callable[[Library], None]
+type IsEvaluated = Callable[[mx.array], bool]
 
 # The query vector, whose length is 5, and vectors named for where they point beside it. Each
 # has a whole-number length, so its score with the query is a ratio of small whole numbers:
@@ -35,78 +40,15 @@ OPPOSITE = [-3.0, -4.0, 0.0]  # -25 / (5 * 5) = -1
 
 
 @pytest.fixture(autouse=True)
-def music(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Work in a folder that holds two files and a folder. There is no `missing.flac` in it."""
+def music(tmp_path: Path) -> None:
+    """Put two files and a folder in the working folder. There is no `missing.flac` in it."""
     for name in ["moved.flac", "other.flac"]:
         (tmp_path / name).touch()
     (tmp_path / "albums").mkdir()
-    monkeypatch.chdir(tmp_path)
-
-
-def library_of(keys: Iterable[str | int]) -> Library:
-    """Return a library with a pending track for each key, in the order given.
-
-    Each track gets a file of its own, made here: `0.flac` for the first, and so on.
-    """
-    library = Library()
-    for number, key in enumerate(keys):
-        path = Path(f"{number}.flac")
-        path.touch()
-        library.add_track(path, key=key)
-    return library
-
-
-def attach(library: Library, vectors: Mapping[str | int, list[float]]) -> None:
-    """Stand in for analysis: give each track named its vector, in the order of `vectors`."""
-    for key, vector in vectors.items():
-        library._attach_vector(key, mx.array(vector))
-
-
-def keys_of(matches: list[Match]) -> list[str | int]:
-    """Return the keys of the matches, in the order they were returned."""
-    return [match.key for match in matches]
-
-
-def check_matches(matches: list[Match], keys: list[str | int], scores: list[float]) -> None:
-    """Check that the matches are for these keys, in this order, with these scores."""
-    assert keys_of(matches) == keys
-    assert [match.score for match in matches] == pytest.approx(scores, abs=TOLERANCE)
-
-
-def stored_rows(library: Library) -> int:
-    """Count the rows of the library's vector store, the dead ones too.
-
-    The count only goes down when the store is compacted.
-    """
-    store = library._store
-    assert store is not None
-    return len(store)
-
-
-def check_bookkeeping(library: Library) -> None:
-    """Check that the tracks and the vector store agree on which track has which row.
-
-    A track has a row exactly when it is analysed. Its row is live and leads back to it,
-    and no other row is live or leads to a track.
-    """
-    store = library._store
-    assert store is not None
-    table = library._tracks
-    held: list[int] = []
-    for track in table:
-        if track.row is None:
-            assert track.state is TrackState.PENDING
-        else:
-            assert track.state is TrackState.ANALYSED
-            assert table.by_row(track.row) is track
-            held.append(track.row)
-    # The table lists the rows it can find a track by, so a row left behind would show here.
-    assert table.rows() == held
-    assert sorted(held) == [row for row in range(len(store)) if store.is_live(row)]
 
 
 @pytest.fixture
-def lib() -> Library:
+def lib(attach: Attach, library_of: LibraryOf) -> Library:
     """A library of six tracks: "far", "query", "same", "waiting", 7 and "near", in that order.
 
     All but "waiting" have a vector, named after the key; that of 7 is SKEW. The vectors were
@@ -123,12 +65,14 @@ def lib() -> Library:
 
 
 @pytest.mark.parametrize("asked", ["query", "same", 7, "far"])
-def test_removed_track_is_in_no_results(lib: Library, asked: str | int) -> None:
+def test_removed_track_is_in_no_results(lib: Library, asked: str | int, keys_of: KeysOf) -> None:
     lib.remove("near")
     assert "near" not in keys_of(lib.similar(asked))
 
 
-def test_removing_a_track_leaves_the_other_matches_and_their_scores(lib: Library) -> None:
+def test_removing_a_track_leaves_the_other_matches_and_their_scores(
+    lib: Library, check_matches: CheckMatches
+) -> None:
     lib.remove("near")
     check_matches(lib.similar("query"), ["same", 7, "far"], [1.0, 0.64, 0.36])
 
@@ -138,13 +82,15 @@ def test_removed_analysed_track_is_not_pending(lib: Library) -> None:
     assert list(lib.pending()) == ["waiting"]
 
 
-def test_removing_a_pending_track_leaves_the_results_as_they_were(lib: Library) -> None:
+def test_removing_a_pending_track_leaves_the_results_as_they_were(
+    lib: Library, check_matches: CheckMatches
+) -> None:
     lib.remove("waiting")
     check_matches(lib.similar("query"), ["same", "near", 7, "far"], [1.0, 0.96, 0.64, 0.36])
 
 
 def test_track_added_under_the_key_of_a_removed_track_starts_without_its_vector(
-    lib: Library,
+    lib: Library, keys_of: KeysOf
 ) -> None:
     lib.remove("near")
     lib.add_track("moved.flac", key="near")
@@ -154,20 +100,26 @@ def test_track_added_under_the_key_of_a_removed_track_starts_without_its_vector(
         lib.similar("near")
 
 
-def test_track_added_under_the_key_of_a_removed_track_can_be_given_a_vector(lib: Library) -> None:
+def test_track_added_under_the_key_of_a_removed_track_can_be_given_a_vector(
+    lib: Library, attach: Attach, check_matches: CheckMatches
+) -> None:
     lib.remove("near")
     lib.add_track("moved.flac", key="near")
     attach(lib, {"near": OPPOSITE})
     check_matches(lib.similar("query"), ["same", 7, "far", "near"], [1.0, 0.64, 0.36, -1.0])
 
 
-def test_removing_an_unknown_key_leaves_the_results_as_they_were(lib: Library) -> None:
+def test_removing_an_unknown_key_leaves_the_results_as_they_were(
+    lib: Library, check_matches: CheckMatches
+) -> None:
     with pytest.raises(KeyError):
         lib.remove("absent")
     check_matches(lib.similar("query"), ["same", "near", 7, "far"], [1.0, 0.96, 0.64, 0.36])
 
 
-def test_tracks_and_store_agree_after_a_removal(lib: Library) -> None:
+def test_tracks_and_store_agree_after_a_removal(
+    lib: Library, check_bookkeeping: CheckBookkeeping
+) -> None:
     lib.remove("near")
     check_bookkeeping(lib)
 
@@ -181,12 +133,16 @@ def test_set_path_makes_an_analysed_track_pending(lib: Library) -> None:
 
 
 @pytest.mark.parametrize("asked", ["query", "same", 7, "far"])
-def test_track_made_pending_by_set_path_is_in_no_results(lib: Library, asked: str | int) -> None:
+def test_track_made_pending_by_set_path_is_in_no_results(
+    lib: Library, asked: str | int, keys_of: KeysOf
+) -> None:
     lib.set_path("near", "moved.flac")
     assert "near" not in keys_of(lib.similar(asked))
 
 
-def test_set_path_leaves_the_other_matches_and_their_scores(lib: Library) -> None:
+def test_set_path_leaves_the_other_matches_and_their_scores(
+    lib: Library, check_matches: CheckMatches
+) -> None:
     lib.set_path("near", "moved.flac")
     check_matches(lib.similar("query"), ["same", 7, "far"], [1.0, 0.64, 0.36])
 
@@ -196,7 +152,9 @@ def test_set_path_to_the_path_a_track_already_has_makes_it_pending(lib: Library)
     assert list(lib.pending()) == ["waiting", "near"]
 
 
-def test_set_path_to_the_path_a_track_already_has_drops_its_vector(lib: Library) -> None:
+def test_set_path_to_the_path_a_track_already_has_drops_its_vector(
+    lib: Library, check_matches: CheckMatches
+) -> None:
     lib.set_path("near", lib.get_path("near"))
     check_matches(lib.similar("query"), ["same", 7, "far"], [1.0, 0.64, 0.36])
 
@@ -207,7 +165,9 @@ def test_track_made_pending_by_set_path_cannot_be_asked_about(lib: Library) -> N
         lib.similar("near")
 
 
-def test_track_made_pending_by_set_path_can_be_given_a_new_vector(lib: Library) -> None:
+def test_track_made_pending_by_set_path_can_be_given_a_new_vector(
+    lib: Library, attach: Attach, check_matches: CheckMatches
+) -> None:
     lib.set_path("near", "moved.flac")
     attach(lib, {"near": OPPOSITE})
     assert list(lib.pending()) == ["waiting"]
@@ -219,12 +179,16 @@ def test_set_path_keeping_the_analysis_keeps_the_track_analysed(lib: Library) ->
     assert list(lib.pending()) == ["waiting"]
 
 
-def test_set_path_keeping_the_analysis_keeps_the_vector(lib: Library) -> None:
+def test_set_path_keeping_the_analysis_keeps_the_vector(
+    lib: Library, check_matches: CheckMatches
+) -> None:
     lib.set_path("near", "moved.flac", keep_analysis=True)
     check_matches(lib.similar("query"), ["same", "near", 7, "far"], [1.0, 0.96, 0.64, 0.36])
 
 
-def test_track_moved_keeping_its_analysis_can_be_asked_about(lib: Library) -> None:
+def test_track_moved_keeping_its_analysis_can_be_asked_about(
+    lib: Library, check_matches: CheckMatches
+) -> None:
     lib.set_path("near", "moved.flac", keep_analysis=True)
     # NEAR against QUERY and against SAME is 0.96, and the two tracks come in library order.
     # Against SKEW it is 12 / 25, and against FAR the same.
@@ -243,7 +207,7 @@ def test_track_moved_keeping_its_analysis_can_be_asked_about(lib: Library) -> No
     ids=["file of another track", "no file", "folder", "flag of a wrong type"],
 )
 def test_rejected_set_path_leaves_the_vector_and_the_state_of_its_track(
-    lib: Library, path: str, keep_analysis: Any, error: type[Exception]
+    lib: Library, path: str, keep_analysis: Any, error: type[Exception], check_matches: CheckMatches
 ) -> None:
     with pytest.raises(error):
         lib.set_path("near", path, keep_analysis=keep_analysis)
@@ -252,7 +216,7 @@ def test_rejected_set_path_leaves_the_vector_and_the_state_of_its_track(
 
 
 def test_set_path_to_an_unreadable_file_leaves_the_vector_and_the_state_of_its_track(
-    lib: Library, make_every_file_unreadable: Callable[[], None]
+    lib: Library, make_every_file_unreadable: Callable[[], None], check_matches: CheckMatches
 ) -> None:
     make_every_file_unreadable()
     with pytest.raises(PermissionError):
@@ -261,14 +225,18 @@ def test_set_path_to_an_unreadable_file_leaves_the_vector_and_the_state_of_its_t
     check_matches(lib.similar("query"), ["same", "near", 7, "far"], [1.0, 0.96, 0.64, 0.36])
 
 
-def test_set_path_for_an_unknown_key_leaves_the_results_as_they_were(lib: Library) -> None:
+def test_set_path_for_an_unknown_key_leaves_the_results_as_they_were(
+    lib: Library, check_matches: CheckMatches
+) -> None:
     with pytest.raises(KeyError):
         lib.set_path("absent", "moved.flac")
     assert list(lib.pending()) == ["waiting"]
     check_matches(lib.similar("query"), ["same", "near", 7, "far"], [1.0, 0.96, 0.64, 0.36])
 
 
-def test_tracks_and_store_agree_after_a_path_change(lib: Library) -> None:
+def test_tracks_and_store_agree_after_a_path_change(
+    lib: Library, check_bookkeeping: CheckBookkeeping
+) -> None:
     lib.set_path("near", "moved.flac")
     check_bookkeeping(lib)
 
@@ -281,23 +249,31 @@ def test_set_paths_makes_every_track_it_updates_pending(lib: Library) -> None:
     assert list(lib.pending()) == ["waiting", 7, "near"]
 
 
-def test_set_paths_drops_the_vector_of_every_track_it_updates(lib: Library) -> None:
+def test_set_paths_drops_the_vector_of_every_track_it_updates(
+    lib: Library, check_matches: CheckMatches
+) -> None:
     lib.set_paths({"near": "moved.flac", 7: "other.flac"})
     check_matches(lib.similar("query"), ["same", "far"], [1.0, 0.36])
 
 
-def test_set_paths_drops_the_vectors_of_tracks_that_swap_their_paths(lib: Library) -> None:
+def test_set_paths_drops_the_vectors_of_tracks_that_swap_their_paths(
+    lib: Library, check_matches: CheckMatches
+) -> None:
     lib.set_paths({"near": lib.get_path(7), 7: lib.get_path("near")})
     check_matches(lib.similar("query"), ["same", "far"], [1.0, 0.36])
 
 
-def test_set_paths_drops_the_vector_of_a_track_given_the_path_it_already_has(lib: Library) -> None:
+def test_set_paths_drops_the_vector_of_a_track_given_the_path_it_already_has(
+    lib: Library, check_matches: CheckMatches
+) -> None:
     lib.set_paths({"near": lib.get_path("near")})
     assert list(lib.pending()) == ["waiting", "near"]
     check_matches(lib.similar("query"), ["same", 7, "far"], [1.0, 0.64, 0.36])
 
 
-def test_track_made_pending_by_set_paths_can_be_given_a_new_vector(lib: Library) -> None:
+def test_track_made_pending_by_set_paths_can_be_given_a_new_vector(
+    lib: Library, attach: Attach, check_matches: CheckMatches
+) -> None:
     lib.set_paths({"near": "moved.flac", 7: "other.flac"})
     attach(lib, {7: OPPOSITE})
     check_matches(lib.similar("query"), ["same", "far", 7], [1.0, 0.36, -1.0])
@@ -308,12 +284,16 @@ def test_set_paths_keeping_the_analysis_keeps_every_track_analysed(lib: Library)
     assert list(lib.pending()) == ["waiting"]
 
 
-def test_set_paths_keeping_the_analysis_keeps_every_vector(lib: Library) -> None:
+def test_set_paths_keeping_the_analysis_keeps_every_vector(
+    lib: Library, check_matches: CheckMatches
+) -> None:
     lib.set_paths({"near": "moved.flac", 7: "other.flac"}, keep_analysis=True)
     check_matches(lib.similar("query"), ["same", "near", 7, "far"], [1.0, 0.96, 0.64, 0.36])
 
 
-def test_swap_keeping_the_analysis_leaves_each_vector_with_its_track(lib: Library) -> None:
+def test_swap_keeping_the_analysis_leaves_each_vector_with_its_track(
+    lib: Library, check_matches: CheckMatches
+) -> None:
     lib.set_paths({"near": lib.get_path(7), 7: lib.get_path("near")}, keep_analysis=True)
     check_matches(lib.similar("query"), ["same", "near", 7, "far"], [1.0, 0.96, 0.64, 0.36])
 
@@ -329,7 +309,7 @@ def test_swap_keeping_the_analysis_leaves_each_vector_with_its_track(lib: Librar
     ids=["no file", "folder", "file of another track"],
 )
 def test_failed_update_in_set_paths_leaves_the_vector_and_the_state_of_its_track(
-    lib: Library, path: str, error: type[Exception]
+    lib: Library, path: str, error: type[Exception], check_matches: CheckMatches
 ) -> None:
     report = lib.set_paths({7: path, "near": "moved.flac"})
     assert isinstance(report.failed[7], error)
@@ -337,14 +317,18 @@ def test_failed_update_in_set_paths_leaves_the_vector_and_the_state_of_its_track
     check_matches(lib.similar("query"), ["same", 7, "far"], [1.0, 0.64, 0.36])
 
 
-def test_unknown_key_in_set_paths_leaves_the_vectors_of_the_other_tracks(lib: Library) -> None:
+def test_unknown_key_in_set_paths_leaves_the_vectors_of_the_other_tracks(
+    lib: Library, check_matches: CheckMatches
+) -> None:
     report = lib.set_paths({"absent": "other.flac", "near": "moved.flac"})
     assert isinstance(report.failed["absent"], KeyError)
     assert list(lib.pending()) == ["waiting", "near"]
     check_matches(lib.similar("query"), ["same", 7, "far"], [1.0, 0.64, 0.36])
 
 
-def test_malformed_set_paths_call_leaves_the_results_as_they_were(lib: Library) -> None:
+def test_malformed_set_paths_call_leaves_the_results_as_they_were(
+    lib: Library, check_matches: CheckMatches
+) -> None:
     keep_analysis: Any = 0
     with pytest.raises(TypeError):
         lib.set_paths({"near": "moved.flac"}, keep_analysis=keep_analysis)
@@ -352,7 +336,9 @@ def test_malformed_set_paths_call_leaves_the_results_as_they_were(lib: Library) 
     check_matches(lib.similar("query"), ["same", "near", 7, "far"], [1.0, 0.96, 0.64, 0.36])
 
 
-def test_tracks_and_store_agree_after_path_changes_of_which_one_failed(lib: Library) -> None:
+def test_tracks_and_store_agree_after_path_changes_of_which_one_failed(
+    lib: Library, check_bookkeeping: CheckBookkeeping
+) -> None:
     lib.set_paths({7: "missing.flac", "near": "moved.flac", "far": "other.flac"})
     check_bookkeeping(lib)
 
@@ -363,7 +349,7 @@ EXTRAS: list[str | int] = ["x1", "x2", "x3", "x4", "x5"]
 
 
 @pytest.fixture(params=[None, 2], ids=["one tail", "blocks of two"])
-def crowd(request: pytest.FixtureRequest) -> Library:
+def crowd(request: pytest.FixtureRequest, attach: Attach, library_of: LibraryOf) -> Library:
     """A library of ten tracks, nine of them with a vector, so that dropping five compacts.
 
     The tracks are "near", "x1", "query", "x2", "x3", 7, "waiting", "same", "x4" and "x5",
@@ -423,14 +409,16 @@ Drop = Callable[[Library, list[str | int]], None]
 
 @every_drop
 def test_store_keeps_its_dead_rows_while_no_more_than_half_are_dead(
-    crowd: Library, drop: Drop
+    crowd: Library, drop: Drop, stored_rows: StoredRows
 ) -> None:
     drop(crowd, EXTRAS[:4])
     assert stored_rows(crowd) == 9
 
 
 @every_drop
-def test_results_are_right_while_the_store_holds_dead_rows(crowd: Library, drop: Drop) -> None:
+def test_results_are_right_while_the_store_holds_dead_rows(
+    crowd: Library, drop: Drop, check_matches: CheckMatches
+) -> None:
     drop(crowd, EXTRAS[:4])
     # "same" and "x5" have the same score, and come in library order.
     check_matches(crowd.similar("query"), ["same", "x5", "near", 7], [1.0, 1.0, 0.96, 0.64])
@@ -438,7 +426,7 @@ def test_results_are_right_while_the_store_holds_dead_rows(crowd: Library, drop:
 
 @every_drop
 def test_store_is_compacted_once_more_than_half_its_rows_are_dead(
-    crowd: Library, drop: Drop
+    crowd: Library, drop: Drop, stored_rows: StoredRows
 ) -> None:
     drop(crowd, EXTRAS)
     assert stored_rows(crowd) == 4
@@ -452,14 +440,16 @@ def test_compaction_puts_the_rows_in_the_order_of_their_tracks(crowd: Library, d
 
 
 @every_drop
-def test_results_are_right_after_a_compaction(crowd: Library, drop: Drop) -> None:
+def test_results_are_right_after_a_compaction(
+    crowd: Library, drop: Drop, check_matches: CheckMatches
+) -> None:
     drop(crowd, EXTRAS)
     check_matches(crowd.similar("query"), ["same", "near", 7], [1.0, 0.96, 0.64])
 
 
 @every_drop
 def test_every_track_that_kept_its_vector_can_be_asked_about_after_a_compaction(
-    crowd: Library, drop: Drop
+    crowd: Library, drop: Drop, check_matches: CheckMatches
 ) -> None:
     drop(crowd, EXTRAS)
     # NEAR against QUERY and against SAME is 0.96, and against SKEW it is 12 / 25.
@@ -474,7 +464,13 @@ def test_every_track_that_kept_its_vector_can_be_asked_about_after_a_compaction(
 @pytest.mark.parametrize("tail_threshold", [None, 5], ids=["one tail", "one block"])
 @every_drop
 def test_dropping_the_last_vectors_compacts_the_store_to_the_first_ones(
-    drop: Drop, tail_threshold: int | None
+    drop: Drop,
+    tail_threshold: int | None,
+    library_of: LibraryOf,
+    attach: Attach,
+    stored_rows: StoredRows,
+    check_matches: CheckMatches,
+    check_bookkeeping: CheckBookkeeping,
 ) -> None:
     library = library_of(["query", "near", "x1", "x2", "x3"])
     if tail_threshold is not None:
@@ -530,7 +526,7 @@ every_failure = pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrup
 @every_failure
 @every_drop
 def test_tracks_keep_their_own_vectors_when_a_compaction_fails(
-    crowd: Library, drop: Drop, error: type[BaseException]
+    crowd: Library, drop: Drop, error: type[BaseException], check_matches: CheckMatches
 ) -> None:
     drop(crowd, EXTRAS[:4])
     drop_while_evaluation_fails(crowd, drop, EXTRAS[4:], error)
@@ -543,7 +539,11 @@ def test_tracks_keep_their_own_vectors_when_a_compaction_fails(
 @every_failure
 @every_drop
 def test_tracks_and_store_agree_when_a_compaction_fails(
-    crowd: Library, drop: Drop, error: type[BaseException]
+    crowd: Library,
+    drop: Drop,
+    error: type[BaseException],
+    stored_rows: StoredRows,
+    check_bookkeeping: CheckBookkeeping,
 ) -> None:
     drop(crowd, EXTRAS[:4])
     drop_while_evaluation_fails(crowd, drop, EXTRAS[4:], error)
@@ -555,7 +555,12 @@ def test_tracks_and_store_agree_when_a_compaction_fails(
 @every_failure
 @every_drop
 def test_store_is_compacted_by_the_next_drop_after_a_compaction_failed(
-    crowd: Library, drop: Drop, error: type[BaseException]
+    crowd: Library,
+    drop: Drop,
+    error: type[BaseException],
+    stored_rows: StoredRows,
+    check_matches: CheckMatches,
+    check_bookkeeping: CheckBookkeeping,
 ) -> None:
     drop(crowd, EXTRAS[:4])
     drop_while_evaluation_fails(crowd, drop, EXTRAS[4:], error)
@@ -613,7 +618,7 @@ every_moment = pytest.mark.parametrize("at", [1, 3], ids=["at the first row", "a
 @every_moment
 @every_drop
 def test_tracks_keep_their_own_vectors_when_a_compaction_is_interrupted_at_their_new_rows(
-    crowd: Library, drop: Drop, at: int
+    crowd: Library, drop: Drop, at: int, check_matches: CheckMatches
 ) -> None:
     drop(crowd, EXTRAS[:4])
     drop_interrupted_while_rows_are_given(crowd, drop, EXTRAS[4:], at)
@@ -626,7 +631,11 @@ def test_tracks_keep_their_own_vectors_when_a_compaction_is_interrupted_at_their
 @every_moment
 @every_drop
 def test_tracks_and_store_agree_when_a_compaction_is_interrupted_at_their_new_rows(
-    crowd: Library, drop: Drop, at: int
+    crowd: Library,
+    drop: Drop,
+    at: int,
+    check_bookkeeping: CheckBookkeeping,
+    stored_rows: StoredRows,
 ) -> None:
     drop(crowd, EXTRAS[:4])
     drop_interrupted_while_rows_are_given(crowd, drop, EXTRAS[4:], at)
@@ -638,7 +647,11 @@ def test_tracks_and_store_agree_when_a_compaction_is_interrupted_at_their_new_ro
 
 @every_drop
 def test_compaction_interrupted_while_the_new_rows_are_planned_leaves_the_store_as_it_was(
-    crowd: Library, drop: Drop
+    crowd: Library,
+    drop: Drop,
+    check_matches: CheckMatches,
+    check_bookkeeping: CheckBookkeeping,
+    stored_rows: StoredRows,
 ) -> None:
     def interrupt(table: object, new_rows: object) -> None:
         raise KeyboardInterrupt("stand-in for a Ctrl-C while the new rows are planned")
@@ -654,19 +667,9 @@ def test_compaction_interrupted_while_the_new_rows_are_planned_leaves_the_store_
     check_matches(crowd.similar("query"), ["same", "near", 7], [1.0, 0.96, 0.64])
 
 
-def is_evaluated(array: mx.array) -> bool:
-    """Return whether `array` holds its values already, without making MLX work them out."""
-    try:
-        # MLX only tells the size of the memory behind an array that has been evaluated.
-        mx.get_array_buffer_size(array)
-    except ValueError:
-        return False
-    return True
-
-
 @every_drop
 def test_compaction_leaves_no_length_in_the_store_still_to_be_worked_out(
-    crowd: Library, drop: Drop
+    crowd: Library, drop: Drop, is_evaluated: IsEvaluated
 ) -> None:
     drop(crowd, EXTRAS)
     store = crowd._store
@@ -686,7 +689,7 @@ def test_path_changes_that_compact_the_store_leave_their_tracks_pending(
 
 @every_drop
 def test_vector_attached_after_a_compaction_is_found_with_its_score(
-    crowd: Library, drop: Drop
+    crowd: Library, drop: Drop, attach: Attach, check_matches: CheckMatches
 ) -> None:
     drop(crowd, EXTRAS)
     attach(crowd, {"waiting": FAR})
@@ -695,7 +698,7 @@ def test_vector_attached_after_a_compaction_is_found_with_its_score(
 
 @every_drop
 def test_track_given_a_vector_after_a_compaction_can_be_asked_about(
-    crowd: Library, drop: Drop
+    crowd: Library, drop: Drop, attach: Attach, check_matches: CheckMatches
 ) -> None:
     drop(crowd, EXTRAS)
     attach(crowd, {"waiting": FAR})
@@ -704,7 +707,9 @@ def test_track_given_a_vector_after_a_compaction_can_be_asked_about(
     check_matches(crowd.similar("waiting"), ["near", 7, "query", "same"], [0.48, 0.48, 0.36, 0.36])
 
 
-def test_track_made_pending_before_a_compaction_can_be_given_a_new_vector(crowd: Library) -> None:
+def test_track_made_pending_before_a_compaction_can_be_given_a_new_vector(
+    crowd: Library, attach: Attach, check_matches: CheckMatches
+) -> None:
     repoint_each(crowd, EXTRAS)
     attach(crowd, {"x2": FAR, "x4": ACROSS})
     check_matches(
@@ -713,7 +718,9 @@ def test_track_made_pending_before_a_compaction_can_be_given_a_new_vector(crowd:
 
 
 @every_drop
-def test_track_removed_after_a_compaction_is_in_no_results(crowd: Library, drop: Drop) -> None:
+def test_track_removed_after_a_compaction_is_in_no_results(
+    crowd: Library, drop: Drop, check_matches: CheckMatches
+) -> None:
     drop(crowd, EXTRAS)
     crowd.remove("near")
     check_matches(crowd.similar("query"), ["same", 7], [1.0, 0.64])
@@ -721,14 +728,16 @@ def test_track_removed_after_a_compaction_is_in_no_results(crowd: Library, drop:
 
 @every_drop
 def test_set_path_after_a_compaction_drops_the_vector_of_its_track(
-    crowd: Library, drop: Drop
+    crowd: Library, drop: Drop, check_matches: CheckMatches
 ) -> None:
     drop(crowd, EXTRAS)
     crowd.set_path(7, "moved.flac")
     check_matches(crowd.similar("query"), ["same", "near"], [1.0, 0.96])
 
 
-def test_store_is_compacted_again_when_half_its_rows_are_dead_once_more(crowd: Library) -> None:
+def test_store_is_compacted_again_when_half_its_rows_are_dead_once_more(
+    crowd: Library, attach: Attach, check_matches: CheckMatches, stored_rows: StoredRows
+) -> None:
     remove_each(crowd, EXTRAS)
     attach(crowd, {"waiting": FAR})
     # Five rows now. Two dead ones are not more than half of them, and three are.
@@ -739,7 +748,9 @@ def test_store_is_compacted_again_when_half_its_rows_are_dead_once_more(crowd: L
     check_matches(crowd.similar("query"), [7], [0.64])
 
 
-def test_dropping_every_vector_leaves_a_store_that_takes_new_ones(crowd: Library) -> None:
+def test_dropping_every_vector_leaves_a_store_that_takes_new_ones(
+    crowd: Library, attach: Attach, check_matches: CheckMatches, stored_rows: StoredRows
+) -> None:
     repoint_together(crowd, ["near", "query", 7, "same", *EXTRAS])
     assert stored_rows(crowd) == 0
     attach(crowd, {"query": QUERY, "near": NEAR})
@@ -747,20 +758,24 @@ def test_dropping_every_vector_leaves_a_store_that_takes_new_ones(crowd: Library
 
 
 @every_drop
-def test_tracks_and_store_agree_while_the_store_holds_dead_rows(crowd: Library, drop: Drop) -> None:
+def test_tracks_and_store_agree_while_the_store_holds_dead_rows(
+    crowd: Library, drop: Drop, check_bookkeeping: CheckBookkeeping
+) -> None:
     drop(crowd, EXTRAS[:4])
     check_bookkeeping(crowd)
 
 
 @every_drop
-def test_tracks_and_store_agree_after_a_compaction(crowd: Library, drop: Drop) -> None:
+def test_tracks_and_store_agree_after_a_compaction(
+    crowd: Library, drop: Drop, check_bookkeeping: CheckBookkeeping
+) -> None:
     drop(crowd, EXTRAS)
     check_bookkeeping(crowd)
 
 
 @every_drop
 def test_tracks_and_store_agree_when_a_vector_is_attached_after_a_compaction(
-    crowd: Library, drop: Drop
+    crowd: Library, drop: Drop, attach: Attach, check_bookkeeping: CheckBookkeeping
 ) -> None:
     drop(crowd, EXTRAS)
     attach(crowd, {"waiting": FAR})

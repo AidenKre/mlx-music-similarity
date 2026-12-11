@@ -8,6 +8,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+import mlx.core as mx
 import pytest
 
 from mlx_music_similarity import DuplicatePathError, Library, SetPathsReport
@@ -34,7 +35,7 @@ def lib() -> Library:
     for key in ["a", "b", "c", "d"]:
         library.add_track(f"{key}.flac", key=key)
     # Stand in for analysis, which nothing public can do yet.
-    library._tracks.by_key("b").state = TrackState.ANALYSED
+    library._attach_vector("b", mx.array([1.0, 0.0, 0.0]))
     return library
 
 
@@ -133,13 +134,13 @@ def test_pending_track_stays_pending_when_analysis_is_kept(lib: Library) -> None
 
 
 def test_keep_analysis_applies_to_every_track_of_the_batch(lib: Library) -> None:
-    lib._tracks.by_key("d").state = TrackState.ANALYSED
+    lib._attach_vector("d", mx.array([1.0, 0.0, 0.0]))
     lib.set_paths({"b": "free.flac", "d": "spare.flac"}, keep_analysis=True)
     assert list(lib.pending()) == ["a", "c"]
 
 
 def test_every_analysed_track_of_the_batch_becomes_pending_by_default(lib: Library) -> None:
-    lib._tracks.by_key("d").state = TrackState.ANALYSED
+    lib._attach_vector("d", mx.array([1.0, 0.0, 0.0]))
     lib.set_paths({"b": "free.flac", "d": "spare.flac"})
     assert list(lib.pending()) == ["a", "b", "c", "d"]
 

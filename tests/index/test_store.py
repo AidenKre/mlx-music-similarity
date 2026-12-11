@@ -1,10 +1,16 @@
 """The vector store: rows handed out in order, a short tail, and blocks that stay as built."""
 
+from collections.abc import Callable
+
 import mlx.core as mx
 import pytest
 
 from mlx_music_similarity._mlx import to_list
+from mlx_music_similarity.index._exact import search
 from mlx_music_similarity.index._store import VectorStore
+
+# The types of the helpers that the conftest files hand out.
+type IsEvaluated = Callable[[mx.array], bool]
 
 # Every value stored here is exactly representable in float32, so this only allows for
 # rounding in the comparison itself.
@@ -298,17 +304,7 @@ def test_compaction_that_keeps_no_row_leaves_the_store_empty() -> None:
     assert store.tail_size == 0
 
 
-def is_evaluated(array: mx.array) -> bool:
-    """Return whether `array` holds its values already, without making MLX work them out."""
-    try:
-        # MLX only tells the size of the memory behind an array that has been evaluated.
-        mx.get_array_buffer_size(array)
-    except ValueError:
-        return False
-    return True
-
-
-def test_compaction_works_out_its_block_at_once() -> None:
+def test_compaction_works_out_its_block_at_once(is_evaluated: IsEvaluated) -> None:
     # Nothing stored has its values yet, so that only the compaction can have forced them.
     store = VectorStore(3, tail_threshold=2)
     for number in range(5):
@@ -318,7 +314,9 @@ def test_compaction_works_out_its_block_at_once() -> None:
     assert is_evaluated(store.blocks[0])
 
 
-def test_compaction_does_not_work_out_the_lengths_of_its_block() -> None:
+def test_compaction_does_not_work_out_the_lengths_of_its_block(
+    is_evaluated: IsEvaluated,
+) -> None:
     # Working them out there would take memory while the old blocks are still held.
     store = store_of(5)
     store.drop(0)
@@ -326,7 +324,9 @@ def test_compaction_does_not_work_out_the_lengths_of_its_block() -> None:
     assert [is_evaluated(lengths) for lengths in store._block_norms] == [False]
 
 
-def test_store_works_out_the_lengths_of_its_blocks_when_asked_to() -> None:
+def test_store_works_out_the_lengths_of_its_blocks_when_asked_to(
+    is_evaluated: IsEvaluated,
+) -> None:
     store = store_of(5)
     store.drop(0)
     store.compact([1, 2, 3, 4])
@@ -334,7 +334,9 @@ def test_store_works_out_the_lengths_of_its_blocks_when_asked_to() -> None:
     assert [is_evaluated(lengths) for lengths in store._block_norms] == [True]
 
 
-def test_lengths_of_every_block_are_worked_out_when_the_store_is_asked_to() -> None:
+def test_lengths_of_every_block_are_worked_out_when_the_store_is_asked_to(
+    is_evaluated: IsEvaluated,
+) -> None:
     # Two blocks of two that nothing has asked a value of, and one vector in the tail.
     store = VectorStore(3, tail_threshold=2)
     for number in range(5):
@@ -709,3 +711,211 @@ def test_tail_chunk_defaults_to_256() -> None:
     for number in range(257):
         store.add(mx.array([float(number)]))
     assert [part.shape for part in store.parts()] == [(256, 1), (1, 1)]
+
+
+# An add waits for the device when its vector completes a chunk or turns the tail into a
+# block. Each case is a store one vector short of that: its tail threshold, its chunk size and
+# how many vectors it holds.
+about_to_wait = pytest.mark.parametrize(
+    ("tail_threshold", "tail_chunk", "held"),
+    [(8192, 256, 255), (5, 2, 4), (4, 2, 3), (2, 256, 5)],
+    ids=[
+        "the 256th vector completes a chunk",
+        "chunks and a loose vector become a block",
+        "the last chunk completes the tail",
+        "loose vectors become a third block",
+    ],
+)
+
+
+def store_about_to_wait(tail_threshold: int, tail_chunk: int, held: int) -> VectorStore:
+    """Return a store of test vectors 0 to `held - 1`, of which row 1 has been dropped."""
+    store = VectorStore(3, tail_threshold=tail_threshold, tail_chunk=tail_chunk)
+    for number in range(held):
+        store.add(vector(number))
+    store.drop(1)
+    return store
+
+
+def add_interrupted(store: VectorStore, new: mx.array, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Add `new` to `store`, with an interrupt raised out of the work the add has MLX do.
+
+    The work is carried out first, and the interrupt is raised when it is done. MLX works as
+    usual again once this returns.
+    """
+    carry_out = mx.eval
+
+    def interrupted(*arrays: mx.array) -> None:
+        carry_out(*arrays)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mx, "eval", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            store.add(new)
+
+
+def check_same(store: VectorStore, other: VectorStore) -> None:
+    """Check that two stores hold the same rows, laid out and answering in the same way."""
+    assert (len(store), store.live_count, store.tail_size) == (
+        len(other),
+        other.live_count,
+        other.tail_size,
+    )
+    assert [block.shape for block in store.blocks] == [block.shape for block in other.blocks]
+    assert [part.shape for part in store.parts()] == [part.shape for part in other.parts()]
+    assert flat(mx.concatenate(store.parts())) == pytest.approx(
+        flat(mx.concatenate(other.parts())), abs=TOLERANCE
+    )
+    for row in range(len(other)):
+        assert to_list(store.vector(row), float) == pytest.approx(
+            to_list(other.vector(row), float), abs=TOLERANCE
+        )
+    assert to_list(store.norms(), float) == pytest.approx(
+        to_list(other.norms(), float), abs=TOLERANCE
+    )
+    assert store.live().tolist() == other.live().tolist()
+    found, expected = search(store, 0, None), search(other, 0, None)
+    assert [row for row, _ in found] == [row for row, _ in expected]
+    assert [score for _, score in found] == pytest.approx(
+        [score for _, score in expected], abs=TOLERANCE
+    )
+
+
+@about_to_wait
+def test_add_interrupted_while_the_device_works_leaves_the_store_as_it_was(
+    tail_threshold: int, tail_chunk: int, held: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = store_about_to_wait(tail_threshold, tail_chunk, held)
+
+    add_interrupted(store, vector(held), monkeypatch)
+
+    check_same(store, store_about_to_wait(tail_threshold, tail_chunk, held))
+
+
+@about_to_wait
+def test_vector_whose_add_was_interrupted_can_be_added_again(
+    tail_threshold: int, tail_chunk: int, held: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = store_about_to_wait(tail_threshold, tail_chunk, held)
+    add_interrupted(store, vector(held), monkeypatch)
+
+    row = store.add(vector(held))
+
+    never_interrupted = store_about_to_wait(tail_threshold, tail_chunk, held)
+    never_interrupted.add(vector(held))
+    assert row == held
+    check_same(store, never_interrupted)
+
+
+def lines(count: int) -> mx.array:
+    """Return test vectors 0 to `count - 1` as one array, a vector per line."""
+    return mx.array([values(number) for number in range(count)])
+
+
+def test_store_started_from_an_array_has_each_line_under_the_row_of_its_number() -> None:
+    store = VectorStore.from_block(lines(4))
+    assert len(store) == 4
+    for row in range(4):
+        assert to_list(store.vector(row), float) == pytest.approx(values(row), abs=TOLERANCE)
+
+
+def test_store_started_from_an_array_holds_that_array_as_its_one_block() -> None:
+    array = lines(4)
+    store = VectorStore.from_block(array)
+    assert (len(store.blocks), store.tail_size) == (1, 0)
+    assert store.blocks[0] is array
+
+
+def test_store_started_from_an_array_takes_its_dimension_from_the_lines() -> None:
+    assert VectorStore.from_block(mx.zeros((2, 5))).dimension == 5
+
+
+def test_every_row_of_a_store_started_from_an_array_is_live() -> None:
+    store = VectorStore.from_block(lines(4))
+    assert store.live_count == 4
+    assert store.live().tolist() == [True, True, True, True]
+
+
+def test_store_started_from_an_array_keeps_the_length_of_each_line() -> None:
+    store = VectorStore.from_block(mx.array(MEASURED))
+    assert to_list(store.norms(), float) == pytest.approx(LENGTHS, abs=TOLERANCE)
+
+
+def test_vector_added_to_a_store_started_from_an_array_gets_the_row_after_its_lines() -> None:
+    store = VectorStore.from_block(lines(4))
+    row = store.add(vector(9))
+    assert row == 4
+    assert to_list(store.vector(4), float) == pytest.approx(values(9), abs=TOLERANCE)
+    assert to_list(store.vector(3), float) == pytest.approx(values(3), abs=TOLERANCE)
+
+
+def test_row_of_a_store_started_from_an_array_can_be_dropped() -> None:
+    store = VectorStore.from_block(lines(4))
+    store.drop(2)
+    assert store.live().tolist() == [True, True, False, True]
+
+
+def test_starting_a_store_from_an_array_does_not_work_out_its_values(
+    is_evaluated: IsEvaluated,
+) -> None:
+    # The array is a computation that nothing has asked the values of.
+    array = lines(4) * 1.0
+    VectorStore.from_block(array)
+    assert not is_evaluated(array)
+
+
+def test_store_started_from_an_array_without_lines_is_empty_and_has_its_dimension() -> None:
+    store = VectorStore.from_block(mx.zeros((0, 3)))
+    assert (len(store), len(store.blocks), store.tail_size) == (0, 0, 0)
+    assert store.dimension == 3
+
+
+def test_store_started_from_an_array_without_lines_takes_vectors_from_row_zero() -> None:
+    store = VectorStore.from_block(mx.zeros((0, 3)))
+    assert store.add(vector(1)) == 0
+    assert to_list(store.vector(0), float) == pytest.approx(values(1), abs=TOLERANCE)
+
+
+@pytest.mark.parametrize("shape", [(3,), (2, 3, 1)], ids=["one vector", "three dimensions"])
+def test_array_that_is_not_one_vector_per_line_cannot_start_a_store(shape: tuple[int, ...]) -> None:
+    with pytest.raises(ValueError, match="one vector per line"):
+        VectorStore.from_block(mx.zeros(shape))
+
+
+def lazy_vector(number: int) -> mx.array:
+    """Return test vector `number` as a computation that MLX has not carried out yet."""
+    return vector(number) * 1.0
+
+
+def test_chunk_of_the_tail_is_worked_out_as_soon_as_it_is_full(is_evaluated: IsEvaluated) -> None:
+    store = VectorStore(3, tail_threshold=8, tail_chunk=2)
+    store.add(lazy_vector(0))
+    store.add(lazy_vector(1))
+    assert is_evaluated(store.parts()[0])
+
+
+def test_block_is_worked_out_as_soon_as_the_tail_is_full(is_evaluated: IsEvaluated) -> None:
+    store = VectorStore(3, tail_threshold=2)
+    store.add(lazy_vector(0))
+    store.add(lazy_vector(1))
+    assert is_evaluated(store.blocks[0])
+
+
+def test_block_built_from_chunks_is_worked_out_as_soon_as_the_tail_is_full(
+    is_evaluated: IsEvaluated,
+) -> None:
+    store = VectorStore(3, tail_threshold=4, tail_chunk=2)
+    for number in range(4):
+        store.add(lazy_vector(number))
+    assert is_evaluated(store.blocks[0])
+
+
+def test_add_that_fills_neither_a_chunk_nor_the_tail_works_nothing_out(
+    is_evaluated: IsEvaluated,
+) -> None:
+    store = VectorStore(3, tail_threshold=8, tail_chunk=4)
+    given = [lazy_vector(number) for number in range(3)]
+    for one in given:
+        store.add(one)
+    assert not any(is_evaluated(one) for one in given)

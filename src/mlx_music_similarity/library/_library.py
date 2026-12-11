@@ -6,14 +6,9 @@ from pathlib import Path
 from typing import TypeGuard, overload
 
 from mlx_music_similarity.errors import DuplicatePathError, LibraryError
+from mlx_music_similarity.library._helpers import default_key, normalise_path, validate_key
 from mlx_music_similarity.library._reports import AddReport, SetPathsReport
-from mlx_music_similarity.library._tracks import (
-    TrackState,
-    TrackTable,
-    default_key,
-    normalise_path,
-    validate_key,
-)
+from mlx_music_similarity.library._tracks import TrackState, TrackTable
 
 
 def _is_readable(path: Path) -> bool:

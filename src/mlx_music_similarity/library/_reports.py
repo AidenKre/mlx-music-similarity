@@ -32,6 +32,21 @@ class SetPathsReport:
 
 
 @dataclass(frozen=True)
+class AnalyzeReport:
+    """What came of analysing tracks. Its attributes cannot be set again or deleted.
+
+    Attributes:
+        analyzed: The keys of the tracks that the call analysed, in the order the tracks
+            were added to the library.
+        failed: The tracks that could not be analysed, which are still pending. Each is
+            under its key, with the error that stopped it.
+    """
+
+    analyzed: list[str | int]
+    failed: dict[str | int, Exception]
+
+
+@dataclass(frozen=True)
 class Match:
     """One track found by `Library.similar`. Its attributes cannot be set again or deleted.
 

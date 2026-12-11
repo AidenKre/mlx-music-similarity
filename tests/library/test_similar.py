@@ -1,8 +1,8 @@
 """Asking a library which tracks are most like one of its tracks.
 
-Nothing public can analyse a track yet, so the tests give tracks their vectors through the
-library's internal method for that. Every test runs inside a temporary folder, so the paths
-here are written relative to it.
+No track is analysed here. The tests want to choose the vectors, so they give tracks their
+vectors through the library's internal method for that. Every test runs inside a temporary
+folder, so the paths here are written relative to it.
 """
 
 import math
@@ -35,12 +35,6 @@ SKEW = [0.0, 4.0, 3.0]  # 16 / (5 * 5) = 0.64
 FAR = [3.0, 0.0, 4.0]  # 9 / (5 * 5) = 0.36
 ACROSS = [0.0, 0.0, 2.0]  # 0 / (5 * 2) = 0
 OPPOSITE = [-3.0, -4.0, 0.0]  # -25 / (5 * 5) = -1
-
-
-@pytest.fixture(autouse=True)
-def music(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Work in an empty folder."""
-    monkeypatch.chdir(tmp_path)
 
 
 @pytest.fixture

@@ -12,14 +12,35 @@ from mlx_music_similarity.errors import (
     DuplicatePathError,
     LibraryError,
     LibraryFormatError,
+    MethodMismatchError,
     NotAnalyzedError,
 )
 from mlx_music_similarity.index._exact import search
 from mlx_music_similarity.index._store import VectorStore
 from mlx_music_similarity.library._fileformat import read_library, write_library
 from mlx_music_similarity.library._helpers import default_key, normalise_path, validate_key
-from mlx_music_similarity.library._reports import AddReport, Match, SetPathsReport
+from mlx_music_similarity.library._reports import (
+    AddReport,
+    AnalyzeReport,
+    Match,
+    SetPathsReport,
+)
 from mlx_music_similarity.library._tracks import TrackState, TrackTable
+from mlx_music_similarity.methods._base import (
+    DEFAULT_METHOD_NAME,
+    Method,
+    current_version_of,
+    find_method,
+)
+from mlx_music_similarity.pipeline._runner import (
+    Decoder,
+    analyze_tracks,
+    check_default_decoder,
+)
+
+# What decodes the tracks of an analysis. While it is None the pipeline decodes them itself,
+# with ffmpeg. This is the place where a test puts a stand-in that starts no program.
+_decoder: Decoder | None = None
 
 
 def _is_writable(folder: Path) -> bool:
@@ -164,6 +185,61 @@ def _changes_that_fit(table: TrackTable, wanted: Mapping[str | int, Path]) -> di
     return {key: path for key, path in wanted.items() if key not in dropped}
 
 
+def _describe(method: Method) -> str:
+    """Say which method this is: its name, its version and each of its settings."""
+    settings = ", ".join(f"{name}={value!r}" for name, value in method.settings.items())
+    return f"{method.name!r} (version {method.version}; {settings or 'no settings'})"
+
+
+def _method_to_analyze_with(named: Method | None, held: Method | None) -> Method:
+    """Return the method an analysis works with, at the version this package has.
+
+    It is the method the call names. For a call that names none it is the method of the
+    library, or the default method of the package if the library has none.
+
+    Args:
+        named: The method the call names, or `None` if it names none.
+        held: The method of the library, or `None` if it has none.
+    """
+    if named is not None:
+        wanted = named
+    elif held is not None:
+        wanted = held
+    else:
+        wanted = find_method(DEFAULT_METHOD_NAME)
+    # The package works a method out in one version only, so that is the version the tracks
+    # are analysed with, whatever version the method was handed over in. It is another one
+    # only for a method that came out of a file of another version: the method of a library
+    # loaded from such a file, held by this library or passed on by the caller.
+    return current_version_of(wanted)
+
+
+def _mismatch(held: Method, named: Method | None) -> MethodMismatchError:
+    """Return the error for a call that cannot analyse with the method of the library.
+
+    Args:
+        held: The method of the library.
+        named: The method the call names, which is not equal to `held`, or `None` for a call
+            that names none, where `held` is at another version than the package has.
+    """
+    said = f"the library was analysed with the method {_describe(held)}"
+    if named is not None:
+        said += f", and this call names the method {_describe(named)}"
+    current = current_version_of(held)
+    if current == held:
+        return MethodMismatchError(
+            f"{said}. Leave `method` out to analyse with the method of the library. A library "
+            "is given another method only by analysing every track again, with force=True"
+        )
+    return MethodMismatchError(
+        f"{said}. This package has version {current.version} of the method of the library, "
+        f"not version {held.version}, and vectors from two versions cannot be compared, so "
+        "no more tracks can be analysed for the library as it is. It can still be searched "
+        "and saved. Analysing with force=True discards its vectors and analyses every track "
+        f"again: with version {current.version} of its method when `method` is left out"
+    )
+
+
 class Library:
     """A collection of music tracks, each with a key and the path of its audio file."""
 
@@ -171,8 +247,14 @@ class Library:
         """Start with no tracks."""
         self._tracks = TrackTable()
         # The vectors of the analysed tracks. There is no store until the first vector
-        # comes, since a store has to be told how long its vectors are.
+        # comes, since a store has to be told how long its vectors are. A store that is left
+        # without a vector stays here until the next one comes, which gets a new store.
         self._store: VectorStore | None = None
+        # The method of the analysis that gave a track its vector when the library had no
+        # method, or the method that the file of a loaded library records. It is the method
+        # of the library only while a track is analysed, which `method` looks at: this is
+        # not cleared when the last analysed track goes.
+        self._method: Method | None = None
 
     def __len__(self) -> int:
         """Count the tracks, whether or not they have been analysed."""
@@ -187,12 +269,26 @@ class Library:
         return (track.key for track in self._tracks)
 
     @property
-    def method(self) -> None:
-        """The method the tracks were analysed with, or `None` while none has been analysed.
+    def method(self) -> Method | None:
+        """The method the analysed tracks were analysed with, or `None` while there are none.
+
+        The first analysis that gives a track its vector settles it, and every later one has
+        to use an equal method, which does not take its place, or be forced. A forced
+        analysis with another method discards every vector first. A library that is left
+        without an analysed track, because they were removed or made pending, has no method
+        again and can be given any.
+
+        A library that was loaded has the method it was saved with, at the version of that
+        method it was analysed with. That need not be the version this package has: see
+        `analyze` for what can be done with such a library.
 
         This can be read but not assigned.
         """
-        return None
+        # The store counts its live rows as they come and go, so this costs the same however
+        # many tracks there are.
+        if self._store is None or not self._store.live_count:
+            return None
+        return self._method
 
     def add_track(self, path: str | os.PathLike[str], *, key: str | int | None = None) -> str | int:
         """Register one track. The file is looked for but not opened, and no audio is read.
@@ -284,6 +380,141 @@ class Library:
             else:
                 added.append(key)
         return AddReport(added, failed)
+
+    def analyze(
+        self, *, workers: int = 1, method: Method | str | None = None, force: bool = False
+    ) -> AnalyzeReport:
+        """Work out a vector for each pending track, or for every track. Nothing is written to disk.
+
+        Each track to analyse is decoded from its stored path and given its vector by the
+        method. A track counts as analysed, and is found by `similar`, from the moment its
+        vector is ready, not only once the call is over. A track that cannot be analysed
+        is noted in the report and is pending afterwards, and does not stop the others.
+
+        Every analysed track of a library has its vector from the same method, the one that
+        `method` gives. So a call that names another method is turned away, and nothing is
+        analysed by it, unless the call is forced.
+
+        A forced call analyses every track, those that are analysed already too, and it is
+        the one way to give a library another method. What becomes of the vectors the tracks
+        have depends on the method of the call:
+
+        - With the method of the library, a track keeps its vector, and is found by
+          `similar` with it, until its new vector is ready, which takes the place of the old
+          one in one step. A track that cannot be analysed keeps its vector until the call
+          is over. Then, with the report, it loses the vector and is pending.
+        - With another method, every vector is discarded once nothing listed under Raises
+          was found, before the first track is decoded, so that every track is pending. The
+          first track to be analysed makes that method the method of the library. If no
+          track is, the library has no method.
+
+        A library loaded from a file that another release of the package wrote may have its
+        method at a version this package does not have. The package analyses with its own
+        version only, and the vectors of two versions do not go together. So such a library
+        can be searched, changed and saved as it is, but no track can be added to its
+        analysed ones: a call that is not forced and has a track to analyse is turned away,
+        also when it names no method. A forced call brings the library up to date. It
+        discards every vector first, as for another method, and analyses every track with
+        the version this package has, which is then the version of the library. When it
+        names no method, it keeps the name and the settings of the library's.
+
+        The problems listed under Raises are looked for in that order, and the first one
+        found is raised, with the library as it was. A malformed call is turned away also
+        when there is no track to analyse, and so is one that is not forced and names another
+        method than the library's. ffmpeg is looked for only when there is a track to
+        analyse. When there is none, the report is empty.
+
+        When the call is ended early, by Ctrl-C or by an error that is not about one track,
+        that is raised and there is no report. The library can be used as before. The tracks
+        that were finished by then are analysed, with the vectors this call gave them. The
+        others are as they were when the first track was decoded. In a call that is not
+        forced they are still pending, and in a forced call with another method they are
+        pending because their vectors were discarded at the start. In a forced call with the
+        method of the library they are analysed, with the vectors they had. That holds also
+        for a track that could not be analysed before the call was ended: only a call that
+        gets to its end, and reports the track, takes its vector away.
+
+        Args:
+            workers: How many tracks are read and decoded at the same time.
+            method: What to analyse the tracks with: a method, or the name of one, which
+                stands for that method with its default settings. When it is left out,
+                the method of the library is used, or the default method of the package
+                if the library has no analysed track. Whichever it is, the tracks are
+                analysed with the version of it that this package has.
+            force: Whether to analyse every track, and not only the pending ones. A call
+                with another method than the library's has to be forced.
+
+        Returns:
+            A report of the keys of the tracks that were analysed by this call, in the
+            order of the tracks, and of the tracks that were not.
+
+        Raises:
+            TypeError: If `workers` is not an `int` (a `bool` is not accepted as one), or
+                if `force` is not a `bool`, or if `method` is not a method, a `str` or
+                `None`.
+            ValueError: If `workers` is less than 1, or if `method` is a name that no
+                method is known by.
+            MethodMismatchError: If the call is not forced and `method` is not equal to
+                the method of the library: it has another name, another version or another
+                value for a setting. Also if the call is not forced and there is a track to
+                analyse, while the method of the library is at another version than this
+                package has, whether the call names that method or none.
+            MissingDependencyError: If there is a track to analyse and ffmpeg is not
+                installed.
+        """
+        if isinstance(workers, bool) or not isinstance(workers, int):
+            raise TypeError(f"workers must be an int, not {type(workers).__name__}")
+        if not isinstance(force, bool):
+            raise TypeError(f"force must be a bool, not {type(force).__name__}")
+        # The method is looked up before the number of workers is, so that an argument of a
+        # wrong type is reported before one with a wrong value.
+        named = None if method is None else find_method(method)
+        if workers < 1:
+            raise ValueError(f"workers must be at least 1, not {workers}")
+        held = self.method
+        if not force and named is not None and held is not None and named != held:
+            raise _mismatch(held, named)
+        if force:
+            tracks = [(track.key, track.path) for track in self._tracks]
+        else:
+            tracks = list(self.pending().items())
+        if not tracks:
+            return AnalyzeReport([], {})
+        chosen = _method_to_analyze_with(named, held)
+        if not force and held is not None and chosen != held:
+            # A named method that is not the library's was turned away further up, so the
+            # method wanted is the library's, and the package has it in another version.
+            raise _mismatch(held, None)
+        check_default_decoder()
+        # Whether the vectors this run gives can stand beside the ones the tracks have. A
+        # library that has analysed tracks and no method does not know where their vectors
+        # came from. They cannot be shown to come from the method of this run, and may not
+        # even have the length of its vectors, so they count as those of another method.
+        same_method = held is not None and chosen == held
+        if force and not same_method:
+            # Nothing is discarded before this point, so a call that is turned away leaves
+            # every vector in place. From here on every track is pending, and the library
+            # without a method until `keep` gives it one.
+            self._discard_analysis(key for key, _ in tracks)
+
+        def keep(key: str | int, vector: mx.array) -> None:
+            # Each vector is stored when the pipeline hands it over, so a run that ends
+            # early keeps the tracks it finished. A library without a method is given the
+            # one of this run with the vector, so that a run which analyses no track leaves
+            # it without. That is also how a forced run brings another method in, having
+            # discarded every vector. Otherwise the library keeps its method: this run's is
+            # equal to it.
+            self._renew_vector(key, vector)
+            if not same_method:
+                self._method = chosen
+
+        failed = dict(analyze_tracks(tracks, chosen, workers, keep, decode=_decoder))
+        if force:
+            # A track that failed still has the vector it had before a forced run with the
+            # method of the library. The pipeline says which tracks failed only here, at the
+            # end of a run, so this is where they lose their vectors, all in one step.
+            self._discard_analysis(failed)
+        return AnalyzeReport([key for key, _ in tracks if key not in failed], failed)
 
     def pending(self) -> dict[str | int, Path]:
         """List the tracks that are still to be analysed, in the order they were added.
@@ -539,7 +770,8 @@ class Library:
 
         The file holds every track, pending ones too: its key, its stored path and whether
         it has been analysed, in the order of the tracks, with the vectors of the analysed
-        ones. No audio goes into it.
+        ones. It also holds the method of the library, if it has one: the name, the version
+        and each setting. No audio goes into it.
 
         The file is named exactly `path`. Nothing is added to the name, a relative path
         starts from the working folder, and a leading `~` is not read as the home folder.
@@ -552,7 +784,8 @@ class Library:
             path: Where the file is to be.
 
         Raises:
-            TypeError: If `path` is not a `str` or an `os.PathLike`.
+            TypeError: If `path` is not a `str` or an `os.PathLike`, or if a setting of the
+                method of the library is of a type that cannot be written to the file.
             FileNotFoundError: If the folder that the file is to be in does not exist.
             IsADirectoryError: If `path` is a directory.
             PermissionError: If the current user may not write in that folder.
@@ -582,7 +815,7 @@ class Library:
             # in the order of their tracks, which is what the file holds.
             self._compact(store)
             vectors = store.blocks[0] if store.blocks else mx.zeros((0, store.dimension))
-        write_library(target, self._tracks, vectors)
+        write_library(target, self._tracks, vectors, self.method)
 
     @classmethod
     def load(cls, path: str | os.PathLike[str]) -> Self:
@@ -592,6 +825,12 @@ class Library:
         stored path and its vector if it was analysed. A key that is an `int` comes back
         as an `int`, and one that is a `str` as a `str`. The library is of the class this
         is called on, which is created without arguments.
+
+        It has the method of the saved library too: a method equal to it, with the same
+        name, version and settings. A setting that the method did not have yet when the
+        file was written has its default value. The version is the one in the file, also
+        when this package has the method in another version. The library is loaded whole
+        all the same, with every vector, and `analyze` says what becomes of it.
 
         The audio files are not looked for, so loading works when they are gone. The
         vectors are read in full before this returns: the library does not need the file
@@ -607,7 +846,9 @@ class Library:
             PermissionError: If the current user may not read the file.
             LibraryFormatError: If `path` is not a regular file, such as a named pipe or a
                 device, or the file is not a library file, or is damaged, or was written in
-                a later version of the format than this package reads.
+                a later version of the format than this package reads, or if this package
+                knows no method by the name of the library's, or knows the method without
+                one of its settings, or the method does not accept the value of one.
         """
         location = _path_as_given(path)
         check_file(location)
@@ -615,7 +856,7 @@ class Library:
         # ever, and a device or a socket holds no library either, so none is opened.
         if not location.is_file():
             raise LibraryFormatError(f"{location} is not a regular file, so it holds no library")
-        tracks, vectors = read_library(location)
+        tracks, vectors, method = read_library(location)
         # MLX reads the values from the file when they are first asked for. Asking here
         # means that a file which cannot give them is reported now, as a fault of the file,
         # and not by whatever search or save comes first.
@@ -629,6 +870,7 @@ class Library:
         library._tracks = tracks
         # An array without lines or columns is what `save` writes for a library that never
         # had a vector, which has no store. Any other array says how long the vectors are.
+        # One without lines says how long they were, which binds no vector to come.
         if vectors.shape != (0, 0):
             library._store = VectorStore.from_block(vectors)
             # A vector with a value that is not a finite number, or with no value but zero,
@@ -642,6 +884,10 @@ class Library:
                     f"{unusable} of the {len(vectors)} vectors in {location} cannot be used: "
                     "every value of a vector must be a finite number, and one of them not zero"
                 )
+        # A file may name a method although none of its tracks is analysed. No save writes
+        # such a file, and nothing needs doing about one: `method` shows the method only
+        # while a track is analysed, and the first track to be analysed brings its own.
+        library._method = method
         return library
 
     def _attach_vector(self, key: str | int, vector: mx.array) -> None:
@@ -650,8 +896,9 @@ class Library:
         The vector is kept as it is given, and as a rule it is not evaluated here. The
         exception is a vector that fills a chunk of the vector store, or its tail: the store
         then has MLX work out that chunk or block at once, this vector with it, so the call
-        waits for the device. The first vector a library is given settles how many values
-        every later one must have. When an error is raised, the library is left as it was.
+        waits for the device. The vector that a library without an analysed track is given
+        settles how many values the next ones must have, for as long as a track is analysed.
+        When an error is raised, the library is left as it was.
 
         Args:
             key: The key of the track. Its type is not checked.
@@ -660,19 +907,55 @@ class Library:
         Raises:
             KeyError: If no track in the library has this key.
             ValueError: If the track already has a vector, or if `vector` is not
-                one-dimensional with as many values as the vectors already here.
+                one-dimensional with as many values as the vectors of the analysed tracks.
         """
         track = self._tracks.by_key(key)
         # A second vector would leave the first in the store, still found by a search.
         if track.row is not None:
             raise ValueError(f"the track {key!r} already has a vector")
-        # A new store is kept only once it has taken the vector, so that a vector it turns
-        # away does not settle the length of the ones to come.
-        store = VectorStore(vector.size) if self._store is None else self._store
+        # A store without a live row has no row at all, since losing the last one compacts
+        # it. It is not used again: the length of its vectors went with them. A new store is
+        # kept only once it has taken the vector, so that a vector it turns away does not
+        # settle the length of the ones to come.
+        store = self._store
+        if store is None or not store.live_count:
+            store = VectorStore(vector.size)
         row = store.add(vector)
         self._store = store
         self._tracks.set_row(key, row)
         track.state = TrackState.ANALYSED
+
+    def _renew_vector(self, key: str | int, vector: mx.array) -> None:
+        """Give a track the vector that analysis found for it, in place of the one it has if any.
+
+        A pending track is given the vector as `_attach_vector` gives it. An analysed track
+        stays analysed: the new vector is stored first, then the track is pointed at it and
+        the row it had is dropped, so the track is at no time without a vector. When an
+        error is raised, the library is left as it was.
+
+        Each vector replaced leaves one dead row, and the store is compacted when `_drop_rows`
+        finds it due. Replacing every vector of a store compacts it at most once: after a
+        compaction no row is dead, and fewer vectors are left to replace than there are rows.
+
+        Args:
+            key: The key of the track. Its type is not checked.
+            vector: A one-dimensional float32 array. It is kept as given, not copied.
+
+        Raises:
+            KeyError: If no track in the library has this key.
+            ValueError: If `vector` is not one-dimensional with as many values as the vectors
+                of the analysed tracks.
+        """
+        old = self._tracks.by_key(key).row
+        store = self._store
+        if old is None or store is None:
+            self._attach_vector(key, vector)
+            return
+        # The store turns a vector of another length away before it changes anything.
+        row = store.add(vector)
+        self._tracks.clear_row(key)
+        self._tracks.set_row(key, row)
+        self._drop_rows([old])
 
     def _discard_analysis(self, keys: Iterable[str | int]) -> None:
         """Make tracks pending and discard the vectors they have.

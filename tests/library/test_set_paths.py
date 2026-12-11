@@ -20,12 +20,11 @@ type Kinds = Callable[[SetPathsReport], dict[str | int, type[Exception]]]
 
 
 @pytest.fixture(autouse=True)
-def music(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Work in a folder that holds six files and a folder. There is no `missing.flac` in it."""
+def music(tmp_path: Path) -> None:
+    """Put six files and a folder in the working folder. There is no `missing.flac` in it."""
     for name in ["a.flac", "b.flac", "c.flac", "d.flac", "free.flac", "spare.flac"]:
         (tmp_path / name).touch()
     (tmp_path / "albums").mkdir()
-    monkeypatch.chdir(tmp_path)
 
 
 @pytest.fixture
@@ -38,7 +37,7 @@ def lib() -> Library:
     library = Library()
     for key in ["a", "b", "c", "d"]:
         library.add_track(f"{key}.flac", key=key)
-    # Stand in for analysis, which nothing public can do yet.
+    # Stand in for analysis, which these tests have no need to run.
     library._attach_vector("b", mx.array([1.0, 0.0, 0.0]))
     return library
 

@@ -13,6 +13,7 @@ import mlx.core as mx
 from mlx_music_similarity._mlx import load_safetensors, to_list, uint8_from_bytes
 from mlx_music_similarity.errors import LibraryFormatError
 from mlx_music_similarity.library._tracks import Track, TrackState, TrackTable
+from mlx_music_similarity.methods._base import Method, rebuild_method
 
 FORMAT = "mlx-music-similarity-library"
 """What the header of a library file gives as its format."""
@@ -73,7 +74,9 @@ def unpack_text(joined: mx.array, ends: mx.array) -> list[bytes]:
     return [data[start:end] for start, end in pairwise(stops)]
 
 
-def write_library(path: Path, tracks: Iterable[Track], vectors: mx.array) -> None:
+def write_library(
+    path: Path, tracks: Iterable[Track], vectors: mx.array, method: Method | None
+) -> None:
     """Write a library to the file at `path`, in place of whatever file is there.
 
     The file is complete under another name in the same folder before it takes the name
@@ -82,8 +85,6 @@ def write_library(path: Path, tracks: Iterable[Track], vectors: mx.array) -> Non
     nothing else is left in the folder. The file is named exactly `path`: no extension is
     added to it.
 
-    No method is recorded yet: the header says that there is none.
-
     Args:
         path: Where the file is to be.
         tracks: The tracks, in the order of the library. They are gone through once, and
@@ -91,10 +92,16 @@ def write_library(path: Path, tracks: Iterable[Track], vectors: mx.array) -> Non
         vectors: A float32 array with one vector per line: the vectors of the analysed
             tracks, in the order of those tracks. When no track is analysed it has no lines.
             It is written as given, without being checked against `tracks`.
+        method: The method the vectors came from, of which the header records the name, the
+            version and each setting, or `None` to have the header say that there is no
+            method. It is written as given too: a caller passes `None` exactly when no
+            track is analysed.
 
     Raises:
         UnicodeEncodeError: If a key or a path cannot be turned into bytes. Nothing has
             been written then.
+        TypeError: If a setting of `method` is not a string, a number or a boolean, or
+            something else that JSON can hold. Nothing has been written then.
         OSError: If the file cannot be written or moved to `path`.
         RuntimeError: If MLX cannot write the arrays.
     """
@@ -124,38 +131,51 @@ def write_library(path: Path, tracks: Iterable[Track], vectors: mx.array) -> Non
         "paths_bytes": paths_bytes,
         "paths_end": paths_end,
     }
+    recorded = None
+    if method is not None:
+        recorded = {
+            "name": method.name,
+            "version": method.version,
+            "settings": dict(method.settings),
+        }
     metadata = {
         "format": FORMAT,
         "format_version": str(FORMAT_VERSION),
         "package_version": version(_DISTRIBUTION),
-        "method": json.dumps(None),
+        "method": json.dumps(recorded),
     }
     _replace_file(path, arrays, metadata)
 
 
-def read_library(path: Path) -> tuple[TrackTable, mx.array]:
+def read_library(path: Path) -> tuple[TrackTable, mx.array, Method | None]:
     """Read the library that `write_library` wrote to the file at `path`.
 
     The paths of the tracks are taken as the file gives them: nothing is looked up in the
     file system, so the audio files need not be there. Arrays and header entries that this
-    version does not know are passed over. What the header says of the method is not read.
+    version does not know are passed over.
 
     Args:
         path: The file to read.
 
     Returns:
-        The tracks and their vectors. The tracks are in the order of the file, each with
-        the state it was written with. The analysed ones have the rows 0, 1, 2 and so on in
-        that order, and the row of a track is the line of its vector in the array, which
-        is float32 with one vector per line and as many lines as there are analysed tracks.
+        The tracks, their vectors, and the method the header records. The tracks are in the
+        order of the file, each with the state it was written with. The analysed ones have
+        the rows 0, 1, 2 and so on in that order, and the row of a track is the line of its
+        vector in the array, which is float32 with one vector per line and as many lines as
+        there are analysed tracks. The method is equal to the one that was written, with
+        the version it had then, whichever version this package has. It is `None` when the
+        header says that there is no method. It is not checked against the tracks: either
+        can be there without the other.
 
     Raises:
         OSError: If the file cannot be opened: for instance, there is no file at `path`, or it
             is a folder, or reading it is not permitted.
         LibraryFormatError: If the file can be opened and is not a library file that this
             version can read: it is not a safetensors file, it is some other safetensors
-            file, it was written in a later version of the format, or its contents do not
-            fit together as a library.
+            file, it was written in a later version of the format, its contents do not
+            fit together as a library, or its method cannot be made again: no method is
+            registered under the name, or the method has no such setting, or does not
+            accept the value of one.
     """
     # MLX raises the same error for a file it cannot open as for one it cannot make sense
     # of, so the file is opened here first: past this, a failed load is down to the contents.
@@ -185,7 +205,7 @@ def read_library(path: Path) -> tuple[TrackTable, mx.array]:
     if missing:
         raise LibraryFormatError(f"{path} lacks these arrays: {', '.join(missing)}")
     try:
-        return _rebuilt(arrays)
+        return *_rebuilt(arrays), _recorded_method(metadata["method"])
     except Exception as error:
         raise LibraryFormatError(f"{path} does not hold a library: {error}") from error
 
@@ -229,6 +249,26 @@ def _rebuilt(arrays: dict[str, mx.array]) -> tuple[TrackTable, mx.array]:
     if vectors.shape[0] != row:
         raise ValueError(f"there are {vectors.shape[0]} vectors for {row} analysed tracks")
     return table, vectors
+
+
+def _recorded_method(entry: str) -> Method | None:
+    """Return the method that a header entry records, or `None` if it records that there is none.
+
+    Whatever goes wrong here means that the entry does not record a method of this package.
+    A setting the entry leaves out has its default value, so a file written before the
+    method had that setting can be read.
+    """
+    recorded = json.loads(entry)
+    if recorded is None:
+        return None
+    name, version, settings = recorded["name"], recorded["version"], recorded["settings"]
+    # A bool is an int to `isinstance`, and no version.
+    if not isinstance(name, str) or type(version) is not int or not isinstance(settings, dict):
+        raise TypeError(
+            "the method is not recorded as a name, a whole number for the version and "
+            f"settings under their names: {entry}"
+        )
+    return rebuild_method(name, version, settings)
 
 
 def _replace_file(path: Path, arrays: dict[str, mx.array], metadata: dict[str, str]) -> None:

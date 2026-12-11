@@ -1,8 +1,8 @@
 """Saving a library to a file, and loading one back.
 
-Nothing public can analyse a track yet, so the tests give tracks their vectors through the
-library's internal method for that. Every test runs inside a temporary folder, so the paths
-here are written relative to it.
+No track is analysed here. The tests want to choose the vectors, so they give tracks their
+vectors through the library's internal method for that. Every test runs inside a temporary
+folder, so the paths here are written relative to it.
 
 Whether the vector store was compacted cannot be seen from outside the library. The tests
 that need to know read the library's private store.
@@ -29,6 +29,7 @@ from mlx_music_similarity.index._store import VectorStore
 from mlx_music_similarity.library._fileformat import read_library
 from mlx_music_similarity.library._library import _is_writable
 from mlx_music_similarity.library._tracks import TrackTable
+from mlx_music_similarity.methods._base import Method
 
 # The types of the helpers that the conftest files hand out.
 type IsEvaluated = Callable[[mx.array], bool]
@@ -38,6 +39,7 @@ type KeysOf = Callable[[list[Match]], list[str | int]]
 type CheckMatches = Callable[[list[Match], list[str | int], list[float]], None]
 type StoredRows = Callable[[Library], int]
 type CheckBookkeeping = Callable[[Library], None]
+type Rewritten = Callable[[Path, Mapping[str, str]], Path]
 
 # A score is worked out in float32, whose rounding is more than ten times finer than this.
 TOLERANCE = 1e-6
@@ -61,11 +63,10 @@ type CheckAnswers = Callable[[Library, Answers], None]
 
 
 @pytest.fixture(autouse=True)
-def music(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Work in a folder that holds `spare.flac` and an empty folder `out` to save into."""
+def music(tmp_path: Path) -> None:
+    """Put `spare.flac` in the working folder, and an empty folder `out` to save into."""
     (tmp_path / "spare.flac").touch()
     (tmp_path / "out").mkdir()
-    monkeypatch.chdir(tmp_path)
 
 
 def tracks_of(library: Library) -> list[tuple[str | int, Path, bool]]:
@@ -140,14 +141,6 @@ def round_trip(library: Library, folder: Path) -> Library:
     target = folder / "round-trip.mms"
     library.save(target)
     return Library.load(target)
-
-
-def rewritten(source: Path, header: Mapping[str, str]) -> Path:
-    """Copy a library file with some header entries replaced, and return the copy."""
-    arrays, metadata = load_safetensors(source)
-    target = source.with_name("rewritten.safetensors")
-    mx.save_safetensors(str(target), arrays, {**metadata, **header})
-    return target
 
 
 # Where a library is saved.
@@ -563,7 +556,7 @@ def test_file_whose_vectors_cannot_be_read_is_refused_by_load(
 ) -> None:
     # MLX takes the values of an array from the file only when they are first needed. Here
     # the file loses them after it has been opened and checked, so only that step can fail.
-    def read_then_empty(path: Path) -> tuple[TrackTable, mx.array]:
+    def read_then_empty(path: Path) -> tuple[TrackTable, mx.array, Method | None]:
         read = read_library(path)
         os.truncate(path, 0)
         return read
@@ -824,12 +817,14 @@ def test_load_counts_only_the_vectors_that_point_nowhere(
         Library.load(with_third_vector(target, [0.0, 0.0, 0.0]))
 
 
-def test_load_of_a_file_in_a_later_format_version_raises_library_format_error(saved: Path) -> None:
+def test_load_of_a_file_in_a_later_format_version_raises_library_format_error(
+    saved: Path, rewritten: Rewritten
+) -> None:
     with pytest.raises(LibraryFormatError):
         Library.load(rewritten(saved, {"format_version": "2"}))
 
 
-def test_file_rewritten_with_its_own_header_loads(saved: Path) -> None:
+def test_file_rewritten_with_its_own_header_loads(saved: Path, rewritten: Rewritten) -> None:
     # The check on the test above: rewriting a file is not what makes it unreadable.
     assert len(Library.load(rewritten(saved, {}))) == 6
 
@@ -886,15 +881,31 @@ def test_library_whose_vectors_were_all_dropped_takes_new_ones_after_loading(
     check_matches(loaded.similar("query"), ["near"], [0.96])
 
 
-def test_library_whose_vectors_were_all_dropped_still_takes_only_their_length_after_loading(
-    emptied: Library, tmp_path: Path
+# A library without a vector does not hold on to the length its vectors had: the next vector
+# it is given settles the length anew. That is so for the library as it is and for the one
+# that comes back from its file, although the file still tells how long the vectors were.
+EMPTIED = pytest.mark.parametrize("reload", [False, True], ids=["as it is", "after loading"])
+
+
+@EMPTIED
+def test_library_whose_vectors_were_all_dropped_takes_vectors_of_another_length(
+    emptied: Library, tmp_path: Path, reload: bool, attach: Attach, check_matches: CheckMatches
 ) -> None:
-    # As before it was saved: the length was settled by the first vector the library had.
+    library = round_trip(emptied, tmp_path / "out") if reload else emptied
+    # The vectors that were dropped had three values each.
+    attach(library, {"query": [3.0, 4.0], "near": [4.0, 3.0]})
+    check_matches(library.similar("query"), ["near"], [0.96])
+
+
+@EMPTIED
+@pytest.mark.parametrize("length", [3, 4], ids=["the old length", "a third length"])
+def test_library_whose_vectors_were_all_dropped_takes_only_the_new_length_once_it_has_a_vector(
+    emptied: Library, tmp_path: Path, reload: bool, length: int
+) -> None:
+    library = round_trip(emptied, tmp_path / "out") if reload else emptied
+    library._attach_vector("query", mx.array([3.0, 4.0]))
     with pytest.raises(ValueError):
-        emptied._attach_vector("query", mx.array([1.0, 2.0]))
-    loaded = round_trip(emptied, tmp_path / "out")
-    with pytest.raises(ValueError):
-        loaded._attach_vector("query", mx.array([1.0, 2.0]))
+        library._attach_vector("near", mx.ones((length,)))
 
 
 def test_library_whose_vectors_were_all_dropped_is_left_as_it_was_by_a_save(

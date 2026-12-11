@@ -45,6 +45,9 @@ convention = "google"
 
 [tool.mypy]
 files = ["src", "tests"]
+# Each test folder may have a conftest.py; this names them apart by their folders.
+mypy_path = ["src"]
+explicit_package_bases = true
 python_version = "3.12"
 strict = true
 disallow_untyped_calls = false

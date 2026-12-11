@@ -1,12 +1,12 @@
 """Asking a library which tracks are most like one of its tracks.
 
-Nothing public can analyse a track yet, so the tests give tracks their vectors through the
-library's internal method for that. Every test runs inside a temporary folder, so the paths
-here are written relative to it.
+No track is analysed here. The tests want to choose the vectors, so they give tracks their
+vectors through the library's internal method for that. Every test runs inside a temporary
+folder, so the paths here are written relative to it.
 """
 
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +14,13 @@ import mlx.core as mx
 import pytest
 
 from mlx_music_similarity import Library, Match, NotAnalyzedError
+
+# The types of the helpers that the conftest files hand out.
+type IsEvaluated = Callable[[mx.array], bool]
+type LibraryOf = Callable[[Iterable[str | int]], Library]
+type Attach = Callable[[Library, Mapping[str | int, list[float]]], None]
+type KeysOf = Callable[[list[Match]], list[str | int]]
+type CheckBookkeeping = Callable[[Library], None]
 
 # A score is worked out in float32, whose rounding is more than ten times finer than this.
 TOLERANCE = 1e-6
@@ -30,48 +37,8 @@ ACROSS = [0.0, 0.0, 2.0]  # 0 / (5 * 2) = 0
 OPPOSITE = [-3.0, -4.0, 0.0]  # -25 / (5 * 5) = -1
 
 
-@pytest.fixture(autouse=True)
-def music(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Work in an empty folder."""
-    monkeypatch.chdir(tmp_path)
-
-
-def library_of(keys: Iterable[str | int]) -> Library:
-    """Return a library with a pending track for each key, in the order given.
-
-    Each track gets a file of its own, made here.
-    """
-    library = Library()
-    for number, key in enumerate(keys):
-        path = Path(f"{number}.flac")
-        path.touch()
-        library.add_track(path, key=key)
-    return library
-
-
-def attach(library: Library, vectors: Mapping[str | int, list[float]]) -> None:
-    """Stand in for analysis: give each track named its vector, in the order of `vectors`."""
-    for key, vector in vectors.items():
-        library._attach_vector(key, mx.array(vector))
-
-
-def keys_of(matches: list[Match]) -> list[str | int]:
-    """Return the keys of the matches, in the order they were returned."""
-    return [match.key for match in matches]
-
-
-def is_evaluated(array: mx.array) -> bool:
-    """Return whether `array` holds its values already, without making MLX work them out."""
-    try:
-        # MLX only tells the size of the memory behind an array that has been evaluated.
-        mx.get_array_buffer_size(array)
-    except ValueError:
-        return False
-    return True
-
-
 @pytest.fixture
-def lib() -> Library:
+def lib(attach: Attach, library_of: LibraryOf) -> Library:
     """A library of six tracks: "far", "query", "same", "waiting", 7 and "near", in that order.
 
     All but "waiting" have a vector, named after the key; that of 7 is SKEW. The vectors were
@@ -82,7 +49,7 @@ def lib() -> Library:
     return library
 
 
-def test_matches_are_the_other_analysed_tracks_best_first(lib: Library) -> None:
+def test_matches_are_the_other_analysed_tracks_best_first(lib: Library, keys_of: KeysOf) -> None:
     assert keys_of(lib.similar("query")) == ["same", "near", 7, "far"]
 
 
@@ -91,44 +58,54 @@ def test_scores_are_the_cosines_of_the_vectors_with_the_query_vector(lib: Librar
     assert scores == pytest.approx([1.0, 0.96, 0.64, 0.36], abs=TOLERANCE)
 
 
-def test_query_track_may_have_an_int_key() -> None:
+def test_query_track_may_have_an_int_key(
+    attach: Attach, keys_of: KeysOf, library_of: LibraryOf
+) -> None:
     library = library_of([7, "other"])
     attach(library, {7: QUERY, "other": NEAR})
     assert keys_of(library.similar(7)) == ["other"]
 
 
 @pytest.mark.parametrize("k", [None, 1, 4, 10])
-def test_query_track_is_never_in_the_results(lib: Library, k: int | None) -> None:
+def test_query_track_is_never_in_the_results(lib: Library, k: int | None, keys_of: KeysOf) -> None:
     assert "query" not in keys_of(lib.similar("query", k))
 
 
 @pytest.mark.parametrize("k", [None, 10])
-def test_pending_tracks_are_never_in_the_results(lib: Library, k: int | None) -> None:
+def test_pending_tracks_are_never_in_the_results(
+    lib: Library, k: int | None, keys_of: KeysOf
+) -> None:
     assert "waiting" not in keys_of(lib.similar("query", k))
 
 
-def test_k_limits_the_results_to_the_k_best(lib: Library) -> None:
+def test_k_limits_the_results_to_the_k_best(lib: Library, keys_of: KeysOf) -> None:
     assert keys_of(lib.similar("query", k=2)) == ["same", "near"]
 
 
-def test_k_may_be_given_by_position(lib: Library) -> None:
+def test_k_may_be_given_by_position(lib: Library, keys_of: KeysOf) -> None:
     assert keys_of(lib.similar("query", 1)) == ["same"]
 
 
 # Four other tracks are analysed. With the query track, five have a vector.
 @pytest.mark.parametrize("k", [4, 5, 6, 100])
-def test_fewer_available_tracks_than_k_returns_them_all(lib: Library, k: int) -> None:
+def test_fewer_available_tracks_than_k_returns_them_all(
+    lib: Library, k: int, keys_of: KeysOf
+) -> None:
     assert keys_of(lib.similar("query", k)) == ["same", "near", 7, "far"]
 
 
 @pytest.mark.parametrize("k", [None, 1, 3])
-def test_no_other_analysed_track_returns_an_empty_list(k: int | None) -> None:
+def test_no_other_analysed_track_returns_an_empty_list(
+    k: int | None, attach: Attach, library_of: LibraryOf
+) -> None:
     library = library_of(["only", "waiting"])
     attach(library, {"only": QUERY})
     assert library.similar("only", k) == []
 
 
-def test_tracks_with_equal_scores_come_out_in_library_order() -> None:
+def test_tracks_with_equal_scores_come_out_in_library_order(
+    attach: Attach, keys_of: KeysOf, library_of: LibraryOf
+) -> None:
     library = library_of(["b", "query", "a", "c"])
     # The vectors go in against the order of the tracks, so the rows do not give it away.
     attach(library, {"c": NEAR, "a": NEAR, "query": QUERY, "b": NEAR})
@@ -139,7 +116,7 @@ def test_tracks_with_equal_scores_come_out_in_library_order() -> None:
     ("k", "keys"), [(2, ["best", "first"]), (3, ["best", "first", "second"])], ids=["k=2", "k=3"]
 )
 def test_tie_across_the_cut_keeps_the_tracks_that_come_first_in_library_order(
-    k: int, keys: list[str]
+    k: int, keys: list[str], attach: Attach, keys_of: KeysOf, library_of: LibraryOf
 ) -> None:
     library = library_of(["first", "query", "second", "best", "third"])
     # The vectors go in against the order of the tracks, so the rows do not give it away.
@@ -147,7 +124,9 @@ def test_tie_across_the_cut_keeps_the_tracks_that_come_first_in_library_order(
     assert keys_of(library.similar("query", k)) == keys
 
 
-def test_similar_works_when_the_audio_files_are_gone(lib: Library, tmp_path: Path) -> None:
+def test_similar_works_when_the_audio_files_are_gone(
+    lib: Library, tmp_path: Path, keys_of: KeysOf
+) -> None:
     for file in tmp_path.resolve().glob("*.flac"):
         file.unlink()
     assert keys_of(lib.similar("query")) == ["same", "near", 7, "far"]
@@ -161,7 +140,9 @@ def test_key_of_a_wrong_type_raises_type_error(lib: Library, key: Any) -> None:
         lib.similar(key)
 
 
-def test_bool_is_not_accepted_as_a_key_even_when_it_equals_the_key_of_a_track() -> None:
+def test_bool_is_not_accepted_as_a_key_even_when_it_equals_the_key_of_a_track(
+    attach: Attach, library_of: LibraryOf
+) -> None:
     library = library_of([1, "other"])
     attach(library, {1: QUERY, "other": NEAR})
     key: Any = True
@@ -196,7 +177,7 @@ def test_unknown_key_raises_key_error(lib: Library, key: str | int) -> None:
         lib.similar(key)
 
 
-def test_unknown_key_raises_key_error_while_no_track_is_analysed() -> None:
+def test_unknown_key_raises_key_error_while_no_track_is_analysed(library_of: LibraryOf) -> None:
     library = library_of(["waiting"])
     with pytest.raises(KeyError):
         library.similar("absent")
@@ -207,7 +188,9 @@ def test_pending_query_track_raises_not_analyzed_error(lib: Library) -> None:
         lib.similar("waiting")
 
 
-def test_pending_query_track_raises_not_analyzed_error_while_no_track_is_analysed() -> None:
+def test_pending_query_track_raises_not_analyzed_error_while_no_track_is_analysed(
+    library_of: LibraryOf,
+) -> None:
     library = library_of(["waiting"])
     with pytest.raises(NotAnalyzedError):
         library.similar("waiting")
@@ -276,7 +259,7 @@ def test_match_cannot_be_given_a_new_attribute(lib: Library) -> None:
         setattr(best, name, None)
 
 
-def test_scores_are_finite_python_floats() -> None:
+def test_scores_are_finite_python_floats(attach: Attach, library_of: LibraryOf) -> None:
     library = library_of(["query", "same", "across", "opposite"])
     attach(library, {"query": QUERY, "same": SAME, "across": ACROSS, "opposite": OPPOSITE})
     scores = [match.score for match in library.similar("query")]
@@ -285,33 +268,41 @@ def test_scores_are_finite_python_floats() -> None:
     assert all(math.isfinite(score) for score in scores)
 
 
-def test_attaching_a_vector_marks_its_track_analysed() -> None:
+def test_attaching_a_vector_marks_its_track_analysed(attach: Attach, library_of: LibraryOf) -> None:
     library = library_of(["a", "b"])
     attach(library, {"a": QUERY})
     assert list(library.pending()) == ["b"]
 
 
-def test_attaching_a_vector_does_not_make_mlx_work_it_out() -> None:
+def test_attaching_a_vector_does_not_make_mlx_work_it_out(
+    is_evaluated: IsEvaluated, library_of: LibraryOf
+) -> None:
     library = library_of(["a"])
     vector = mx.array(QUERY) * 2
     library._attach_vector("a", vector)
     assert not is_evaluated(vector)
 
 
-def test_attaching_a_vector_to_an_unknown_key_raises_key_error() -> None:
+def test_attaching_a_vector_to_an_unknown_key_raises_key_error(
+    attach: Attach, library_of: LibraryOf
+) -> None:
     library = library_of(["a"])
     with pytest.raises(KeyError):
         attach(library, {"b": QUERY})
 
 
-def test_attaching_a_second_vector_to_a_track_raises_value_error() -> None:
+def test_attaching_a_second_vector_to_a_track_raises_value_error(
+    attach: Attach, library_of: LibraryOf
+) -> None:
     library = library_of(["query", "other"])
     attach(library, {"query": QUERY, "other": NEAR})
     with pytest.raises(ValueError, match="vector"):
         attach(library, {"other": SAME})
 
 
-def test_refused_second_vector_leaves_the_results_as_they_were() -> None:
+def test_refused_second_vector_leaves_the_results_as_they_were(
+    attach: Attach, keys_of: KeysOf, library_of: LibraryOf
+) -> None:
     library = library_of(["query", "other"])
     attach(library, {"query": QUERY, "other": NEAR})
     with pytest.raises(ValueError, match="vector"):
@@ -322,14 +313,16 @@ def test_refused_second_vector_leaves_the_results_as_they_were() -> None:
     assert keys_of(library.similar("other")) == ["query"]
 
 
-def test_vector_of_another_length_than_the_first_raises_value_error() -> None:
+def test_vector_of_another_length_than_the_first_raises_value_error(
+    attach: Attach, library_of: LibraryOf
+) -> None:
     library = library_of(["a", "b"])
     attach(library, {"a": QUERY})
     with pytest.raises(ValueError, match="shape"):
         attach(library, {"b": [3.0, 4.0]})
 
 
-def test_refused_vector_leaves_its_track_pending() -> None:
+def test_refused_vector_leaves_its_track_pending(attach: Attach, library_of: LibraryOf) -> None:
     library = library_of(["a", "b"])
     attach(library, {"a": QUERY})
     with pytest.raises(ValueError, match="shape"):
@@ -338,13 +331,69 @@ def test_refused_vector_leaves_its_track_pending() -> None:
     assert library.similar("a") == []
 
 
-def test_first_vector_that_is_not_one_dimensional_raises_value_error() -> None:
+def spread(key: int) -> list[float]:
+    """Return a vector of length 1 at `key` 256ths of a half turn from the first axis.
+
+    So of the vectors of two keys from 0 to 255, the nearer the keys, the higher the score,
+    and by far more than float32 rounds off.
+    """
+    angle = key * math.pi / 256
+    return [math.cos(angle), math.sin(angle)]
+
+
+@pytest.fixture
+def interrupted(attach: Attach, library_of: LibraryOf, monkeypatch: pytest.MonkeyPatch) -> Library:
+    """A library of 256 tracks, keyed 0 to 255, whose last vector was interrupted on its way in.
+
+    The first 255 tracks have a vector each. The vector store has MLX work out every 256th
+    vector with the 255 before it, and for track 255 an interrupt was raised out of that
+    work, once it was done.
+    """
+    library = library_of(range(256))
+    attach(library, {key: spread(key) for key in range(255)})
+    carry_out = mx.eval
+
+    def interrupt(*arrays: mx.array) -> None:
+        carry_out(*arrays)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mx, "eval", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            attach(library, {255: spread(255)})
+    return library
+
+
+def test_interrupted_attach_leaves_the_tracks_and_the_store_agreeing(
+    interrupted: Library, check_bookkeeping: CheckBookkeeping
+) -> None:
+    check_bookkeeping(interrupted)
+
+
+def test_interrupted_attach_leaves_the_results_as_they_were(
+    interrupted: Library, keys_of: KeysOf
+) -> None:
+    assert keys_of(interrupted.similar(254)) == list(range(253, -1, -1))
+
+
+def test_vector_whose_attach_was_interrupted_can_be_attached_again(
+    interrupted: Library, attach: Attach, check_bookkeeping: CheckBookkeeping, keys_of: KeysOf
+) -> None:
+    attach(interrupted, {255: spread(255)})
+    check_bookkeeping(interrupted)
+    assert interrupted.pending() == {}
+    assert keys_of(interrupted.similar(255)) == list(range(254, -1, -1))
+
+
+def test_first_vector_that_is_not_one_dimensional_raises_value_error(library_of: LibraryOf) -> None:
     library = library_of(["a"])
     with pytest.raises(ValueError, match="shape"):
         library._attach_vector("a", mx.array([QUERY, NEAR]))
 
 
-def test_refused_first_vector_does_not_fix_the_length_of_the_vectors() -> None:
+def test_refused_first_vector_does_not_fix_the_length_of_the_vectors(
+    attach: Attach, keys_of: KeysOf, library_of: LibraryOf
+) -> None:
     library = library_of(["a", "b"])
     with pytest.raises(ValueError, match="shape"):
         library._attach_vector("a", mx.array([QUERY, NEAR]))

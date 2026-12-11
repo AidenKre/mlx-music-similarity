@@ -20,14 +20,14 @@ PACKAGE_DIR = Path(__file__).parent.parent / "src" / PACKAGE
 MAY_USE: dict[str, frozenset[str]] = {
     "library": frozenset({"index", "pipeline", "assets", "methods"}),
     "pipeline": frozenset({"audio", "methods"}),
-    "methods": frozenset({"nn", "assets"}),
+    "methods": frozenset({"nn", "assets", "audio"}),
     "nn": frozenset(),
     "audio": frozenset(),
     "index": frozenset(),
     "assets": frozenset(),
 }
 # The modules at the bottom: every part may use them, and they import nothing from the package.
-SHARED = frozenset({"errors", "_mlx"})
+SHARED = frozenset({"errors", "_mlx", "_files"})
 # The parts on top: they may import anything in the package, and no folder or shared
 # module may import them.
 ENTRY_POINTS = frozenset({"__init__", "__main__", "cli"})
@@ -82,6 +82,7 @@ def _imported_names(tree: ast.AST, package: tuple[str, ...]) -> Iterator[tuple[s
         ("pipeline", "methods"),
         ("methods", "nn"),
         ("methods", "assets"),
+        ("methods", "audio"),
     ],
 )
 def test_allowed_direction_passes(folder: str, used: str) -> None:
@@ -210,13 +211,19 @@ def test_mlx_module_may_be_imported_from_anywhere(folder: str) -> None:
     assert forbidden_imports(source, f"{folder}/_module.py") == []
 
 
+@pytest.mark.parametrize("folder", EVERY_FOLDER)
+def test_files_module_may_be_imported_from_anywhere(folder: str) -> None:
+    source = "from mlx_music_similarity._files import check_file\nfrom .. import _files\n"
+    assert forbidden_imports(source, f"{folder}/_module.py") == []
+
+
 @pytest.mark.parametrize("path", ["__init__.py", "__main__.py", "cli/_module.py"])
 def test_entry_point_may_import_any_part(path: str) -> None:
     source = "from mlx_music_similarity.library import Library\n"
     assert forbidden_imports(source, path) == []
 
 
-@pytest.mark.parametrize("module", ["errors.py", "_mlx.py"])
+@pytest.mark.parametrize("module", ["errors.py", "_mlx.py", "_files.py"])
 def test_shared_module_importing_a_folder_fails(module: str) -> None:
     source = "from .library import Library\n"
     assert forbidden_imports(source, module) == ["mlx_music_similarity.library.Library"]

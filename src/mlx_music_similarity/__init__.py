@@ -14,6 +14,7 @@ from .errors import (
 )
 from .library._library import Library
 from .library._reports import AddReport, AnalyzeReport, Match, SetPathsReport
+from .methods._assets import download
 
 __all__ = [
     "AddReport",
@@ -31,4 +32,5 @@ __all__ = [
     "MissingWeightsError",
     "NotAnalyzedError",
     "SetPathsReport",
+    "download",
 ]

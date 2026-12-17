@@ -39,15 +39,16 @@ def to_float(array: mx.array) -> float:
     return cast(float, array.item())
 
 
-def to_list[T: (int, float)](array: mx.array, element: type[T]) -> list[T]:
+def to_list[T: (bool, int, float)](array: mx.array, element: type[T]) -> list[T]:
     """Return the values of a one-dimensional array as a list.
 
     This evaluates the array, so keep it out of loops over tracks.
 
     Args:
         array: A one-dimensional array.
-        element: What the array's type holds: `int` for an integer array, `float` for a
-            floating-point one. It only sets the type of the result; nothing is converted.
+        element: What the array's type holds: `bool` for an array of true-or-false values,
+            `int` for an integer array, `float` for a floating-point one. It only sets the
+            type of the result; nothing is converted.
     """
     return cast(list[T], array.tolist())
 

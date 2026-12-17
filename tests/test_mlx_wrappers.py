@@ -51,6 +51,13 @@ def test_integer_array_converts_to_a_list_of_ints() -> None:
     assert all(type(value) is int for value in values)
 
 
+def test_boolean_array_converts_to_a_list_of_bools() -> None:
+    values: list[bool] = to_list(mx.array([True, False, True]), bool)
+
+    assert values == [True, False, True]
+    assert all(type(value) is bool for value in values)
+
+
 def test_float_array_converts_to_a_list_of_floats() -> None:
     values: list[float] = to_list(mx.array([0.5, -1.25]), float)
 

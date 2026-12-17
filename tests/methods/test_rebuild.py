@@ -6,6 +6,7 @@ is made. The method of this file is not: both are fixed in its class, so it show
 method can be made again at another version without handing the version to its class.
 """
 
+import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -13,6 +14,7 @@ from typing import Any
 import mlx.core as mx
 import pytest
 
+from mlx_music_similarity.assets._download import Asset
 from mlx_music_similarity.audio._spec import AudioSpec
 from mlx_music_similarity.methods._base import Method, current_version_of, rebuild_method
 
@@ -112,6 +114,23 @@ def test_rebuilt_method_feeds_as_the_registered_one_does(
 
 
 @pytest.mark.usefixtures("fake_is_registered")
+def test_rebuilt_method_has_the_files_and_the_licence_notice_of_the_registered_one(
+    fake_method: FakeMethod, register_method: RegisterMethod
+) -> None:
+    asset = Asset(
+        name="model.safetensors",
+        url="https://example.org/files/model.safetensors",
+        sha256=hashlib.sha256(b"the bytes of a file that a method depends on").hexdigest(),
+    )
+    register_method("fake", lambda: fake_method(assets=[asset], licence_notice="The terms."))
+
+    rebuilt = rebuild_method("fake", 1, {"length": 4})
+
+    assert rebuilt.assets == (asset,)
+    assert rebuilt.licence_notice == "The terms."
+
+
+@pytest.mark.usefixtures("fake_is_registered")
 @pytest.mark.parametrize("version", [2, 0], ids=["later", "earlier"])
 def test_method_is_rebuilt_at_a_version_other_than_the_registered_one(
     fake_method: FakeMethod, version: int
@@ -180,7 +199,9 @@ def test_rebuilding_with_a_setting_the_method_does_not_have_raises_value_error()
 
 
 @pytest.mark.usefixtures("fake_is_registered")
-@pytest.mark.parametrize("field_name", ["name", "version", "audio", "batch_size"])
+@pytest.mark.parametrize(
+    "field_name", ["name", "version", "audio", "batch_size", "assets", "licence_notice"]
+)
 def test_rebuilding_with_something_that_is_not_a_setting_raises_value_error(
     field_name: str,
 ) -> None:

@@ -4,11 +4,13 @@ The stand-in cuts a track into slices of `length` samples, multiplies them by `s
 gives the track the mean of its slices. Those two are its settings.
 """
 
+import hashlib
 from collections.abc import Callable
 
 import mlx.core as mx
 import pytest
 
+from mlx_music_similarity.assets._download import Asset
 from mlx_music_similarity.audio._spec import AudioSpec
 from mlx_music_similarity.methods._base import Method
 
@@ -21,7 +23,24 @@ type IsEvaluated = Callable[[mx.array], bool]
 TOLERANCE = 1e-6
 
 # Everything a stand-in method holds.
-ATTRIBUTES = ["name", "version", "audio", "batch_size", "length", "scale"]
+ATTRIBUTES = [
+    "name",
+    "version",
+    "audio",
+    "batch_size",
+    "assets",
+    "licence_notice",
+    "length",
+    "scale",
+]
+
+# A file for a method to declare, which nothing here fetches, and what to say before it is.
+ASSET = Asset(
+    name="model.safetensors",
+    url="https://example.org/files/model.safetensors",
+    sha256=hashlib.sha256(b"the bytes of a file that a method depends on").hexdigest(),
+)
+NOTICE = "These files may be used on the terms of their licence."
 
 
 def test_method_has_the_name_it_was_given(fake_method: FakeMethod) -> None:
@@ -89,6 +108,36 @@ def test_method_declares_the_audio_it_needs(fake_method: FakeMethod) -> None:
 
 def test_method_declares_its_default_batch_size(fake_method: FakeMethod) -> None:
     assert fake_method(batch_size=4).batch_size == 4
+
+
+def test_method_that_declares_no_files_has_none(fake_method: FakeMethod) -> None:
+    assert fake_method().assets == ()
+
+
+def test_method_that_declares_no_licence_notice_has_an_empty_one(fake_method: FakeMethod) -> None:
+    assert fake_method().licence_notice == ""
+
+
+def test_method_declares_the_files_it_needs(fake_method: FakeMethod) -> None:
+    assert fake_method(assets=[ASSET]).assets == (ASSET,)
+
+
+def test_method_declares_its_licence_notice(fake_method: FakeMethod) -> None:
+    assert fake_method(licence_notice=NOTICE).licence_notice == NOTICE
+
+
+def test_files_and_licence_notice_take_no_part_in_equality(fake_method: FakeMethod) -> None:
+    assert fake_method(assets=[ASSET], licence_notice=NOTICE) == fake_method()
+
+
+def test_files_and_licence_notice_take_no_part_in_the_hash(fake_method: FakeMethod) -> None:
+    assert hash(fake_method(assets=[ASSET], licence_notice=NOTICE)) == hash(fake_method())
+
+
+def test_files_and_licence_notice_are_not_settings(fake_method: FakeMethod) -> None:
+    method = fake_method(assets=[ASSET], licence_notice=NOTICE)
+
+    assert sorted(method.settings) == ["length", "scale"]
 
 
 def test_fake_method_prepares_samples_into_slices_and_drops_the_rest(

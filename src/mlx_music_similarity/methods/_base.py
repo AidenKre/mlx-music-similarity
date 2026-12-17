@@ -7,6 +7,7 @@ from typing import Any
 
 import mlx.core as mx
 
+from mlx_music_similarity.assets._download import Asset
 from mlx_music_similarity.audio._spec import AudioSpec
 
 
@@ -22,9 +23,11 @@ class Method(ABC):
       equal, and equal methods have the same hash.
 
     A method has two sides, kept apart here. What it declares tells the code that runs it
-    how to feed it: `audio` and `batch_size`. Neither changes the vectors, so neither takes
-    part in equality or in the hash. What it does is the three jobs, `prepare`, `compute`
-    and `combine`. A track's vector comes from preparing its samples, computing its items in
+    how to feed it, `audio` and `batch_size`, and what has to be on the machine for it,
+    `assets` and `licence_notice`. None of them is a setting, and none takes part in
+    equality or in the hash: two methods with one name, one version and the same settings
+    give the same vectors. What it does is the three jobs, `prepare`, `compute` and
+    `combine`. A track's vector comes from preparing its samples, computing its items in
     batches of any size, alongside the items of any other tracks, and combining its results.
 
     No job works anything out by itself. Each returns an array that MLX has not evaluated
@@ -37,12 +40,18 @@ class Method(ABC):
             same audio.
         audio: The form the method needs a track's audio in.
         batch_size: How many items to hand to `compute` at once, unless told otherwise.
+        assets: The files that have to be on the machine before the method can compute. A
+            method that works without any has none.
+        licence_notice: What a user is told before those files are fetched: whose they are
+            and on what terms they may be used. It is empty when there is nothing to tell.
     """
 
     name: str
     version: int
     audio: AudioSpec = field(compare=False)
     batch_size: int = field(compare=False)
+    assets: tuple[Asset, ...] = field(default=(), compare=False)
+    licence_notice: str = field(default="", compare=False)
 
     @property
     def settings(self) -> Mapping[str, object]:

@@ -13,11 +13,13 @@ from .errors import (
     NotAnalyzedError,
 )
 from .library._library import Library
-from .library._reports import AddReport, Match, SetPathsReport
+from .library._reports import AddReport, AnalyzeReport, Match, SetPathsReport
+from .methods._assets import download
 
 __all__ = [
     "AddReport",
     "AnalysisError",
+    "AnalyzeReport",
     "AudioDecodeError",
     "DuplicateKeyError",
     "DuplicatePathError",
@@ -30,4 +32,5 @@ __all__ = [
     "MissingWeightsError",
     "NotAnalyzedError",
     "SetPathsReport",
+    "download",
 ]

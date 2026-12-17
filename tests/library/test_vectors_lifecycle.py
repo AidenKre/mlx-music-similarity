@@ -1,8 +1,8 @@
 """What becomes of a track's vector when the track is removed or pointed at another file.
 
-Nothing public can analyse a track yet, so the tests give tracks their vectors through the
-library's internal method for that. Every test runs inside a temporary folder, so the paths
-here are written relative to it.
+No track is analysed here. The tests want to choose the vectors, so they give tracks their
+vectors through the library's internal method for that. Every test runs inside a temporary
+folder, so the paths here are written relative to it.
 
 Whether the vector store was compacted cannot be seen from outside the library. The tests
 that need to know read the library's private store and count its rows, dead ones included.
@@ -40,12 +40,11 @@ OPPOSITE = [-3.0, -4.0, 0.0]  # -25 / (5 * 5) = -1
 
 
 @pytest.fixture(autouse=True)
-def music(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Work in a folder that holds two files and a folder. There is no `missing.flac` in it."""
+def music(tmp_path: Path) -> None:
+    """Put two files and a folder in the working folder. There is no `missing.flac` in it."""
     for name in ["moved.flac", "other.flac"]:
         (tmp_path / name).touch()
     (tmp_path / "albums").mkdir()
-    monkeypatch.chdir(tmp_path)
 
 
 @pytest.fixture

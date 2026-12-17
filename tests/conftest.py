@@ -6,24 +6,32 @@ a fixture whose value is that function, which the test then calls.
 
 Helpers that only the tests of one folder need are in the `conftest.py` of that folder.
 
-The helpers come in four groups, in this order:
+The helpers come in five groups, in this order:
 
+- The cache folder, which every test is given without naming anything: a folder of its own
+  inside its temporary folder. So nothing a test does can reach the cache of the user. With
+  it comes a way to put a file of a method into that folder by hand.
 - Stand-ins, which replace something the package relies on, so that no test depends on file
-  modes or on what is installed on the machine.
+  modes, on what is installed on the machine, or on the network. One of them every test is
+  given without naming anything: it fails a test that is about to use the network.
 - Readers, which tell a test something about a value that the value does not show by itself.
-- Methods, which give an analysis method that needs no model, the means to register one, and
-  a way to have something called at the start of one of its steps.
+- Methods, which give an analysis method that needs no model, the means to register one, a
+  way to have something called at the start of one of its steps, and a record of which files
+  were looked at to see whether a method can be used.
 - Threads, which let a test make a call on a thread of its own.
 """
 
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
+from pathlib import Path
+from typing import NoReturn
 
 import mlx.core as mx
 import pytest
 
+from mlx_music_similarity.assets._download import Asset, Fetcher, has_hash
 from mlx_music_similarity.audio._spec import AudioSpec
 from mlx_music_similarity.errors import AnalysisError
 from mlx_music_similarity.methods import _base
@@ -33,6 +41,46 @@ from mlx_music_similarity.methods._base import Method
 # ends in a moment unless the test or the code it tests is broken, so this only decides how
 # soon that shows.
 TIMEOUT = 10.0
+
+
+# The cache folder.
+
+
+@pytest.fixture(autouse=True)
+def temporary_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Have the package keep the files of methods in a folder of the test's temporary folder.
+
+    Every test gets this without naming it: the environment variable that names the cache
+    folder is set for as long as the test runs, so code that asks where the cache is, with
+    the environment of the process, is told this folder and never the one of the user. A
+    test that wants to know the folder names this helper and is given it. The folder is not
+    made here.
+    """
+    folder = tmp_path / "cache"
+    monkeypatch.setenv("MLX_MUSIC_SIMILARITY_CACHE", str(folder))
+    return folder
+
+
+@pytest.fixture
+def place_file(temporary_cache: Path) -> Callable[[Method, str, bytes], Path]:
+    """Give a function that puts a file of a method into the cache by hand, as a user might.
+
+    It takes the method, the name of the file and the bytes for the file to hold. The file is
+    written into the folder of the cache that belongs to the method at its version, which is
+    made if need be, and a file that is there under the name is replaced. The package is not
+    asked where that folder is: the function works it out from the layout of the cache.
+
+    It returns the path of the file.
+    """
+
+    def place_file(method: Method, name: str, content: bytes) -> Path:
+        folder = temporary_cache / method.name / str(method.version)
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / name
+        path.write_bytes(content)
+        return path
+
+    return place_file
 
 
 # Stand-ins.
@@ -67,6 +115,100 @@ def put_ffmpeg_at(monkeypatch: pytest.MonkeyPatch) -> Callable[[str | None], Non
         monkeypatch.setattr("mlx_music_similarity.audio._ffmpeg.which", which)
 
     return switch
+
+
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Have the test fail if the package is about to open an address over the network.
+
+    Every test gets this without naming it: for as long as the test runs, what the package
+    opens an address with is replaced by something that opens nothing and fails the test,
+    saying which address it was. So no test can use the network, whatever it forgets. A test
+    of the code that opens an address puts a stand-in of its own in the same place.
+    """
+
+    def refuse(url: object, *args: object, **kwargs: object) -> NoReturn:
+        pytest.fail(
+            f"the test was about to open {url} over the network. Give it a stand-in for "
+            "what fetches a file, or for what opens an address"
+        )
+
+    monkeypatch.setattr("mlx_music_similarity.assets._fetcher.urlopen", refuse)
+
+
+# What a test chooses to be found at each address: the bytes of the file there, or the error
+# that fetching from there raises.
+type Found = Mapping[str, bytes | BaseException]
+
+
+class StandInFetcher:
+    """A stand-in for fetching over the network, which finds at each address what a test chose.
+
+    Attributes:
+        fetched: The address of each call, added as the call is made.
+    """
+
+    def __init__(self, found: Found) -> None:
+        self._found = dict(found)
+        self.fetched: list[str] = []
+
+    def __call__(self, url: str, path: Path) -> None:
+        """Write the bytes chosen for `url` into the file at `path`, or fail as chosen for it.
+
+        A fetch that fails has written the start of a file by then, as one that is cut off
+        part of the way has.
+        """
+        self.fetched.append(url)
+        outcome = self._found[url]
+        if isinstance(outcome, BaseException):
+            path.write_bytes(b"the start of a file")
+            raise outcome
+        path.write_bytes(outcome)
+
+
+@pytest.fixture
+def stand_in_fetcher() -> Callable[[Found], tuple[Fetcher, list[str]]]:
+    """Give a function that returns a stand-in for fetching over the network.
+
+    It takes what is found at each address: the bytes of the file there, or the error that
+    fetching from there raises, which may be an interruption. The stand-in writes those bytes
+    into the file it is told to write. When it is to fail, it writes the start of a file and
+    then raises the error. An address that was not named ends the call with a `KeyError`.
+
+    The function returns the stand-in, to hand to the code that fetches, and with it a list
+    that an address is added to each time the stand-in is asked to fetch from it, in the
+    order of the calls.
+    """
+
+    def stand_in_fetcher(found: Found) -> tuple[Fetcher, list[str]]:
+        fetcher = StandInFetcher(found)
+        return fetcher, fetcher.fetched
+
+    return stand_in_fetcher
+
+
+@pytest.fixture
+def fetch_as(
+    monkeypatch: pytest.MonkeyPatch,
+    stand_in_fetcher: Callable[[Found], tuple[Fetcher, list[str]]],
+) -> Callable[[Found], list[str]]:
+    """Give a function that puts a stand-in where the package has the files of a method fetched.
+
+    It takes what is found at each address, as `stand_in_fetcher` does: the bytes of the
+    file there, or the error that fetching from there raises. From then on, until the test
+    ends, fetching the files of a method reaches nothing outside the test. Calling the
+    function again puts a new stand-in in place of the last.
+
+    It returns a list that an address is added to each time the stand-in is asked to fetch
+    from it, in the order of the calls.
+    """
+
+    def fetch_as(found: Found) -> list[str]:
+        fetcher, fetched = stand_in_fetcher(found)
+        monkeypatch.setattr("mlx_music_similarity.methods._assets._fetch", fetcher)
+        return fetched
+
+    return fetch_as
 
 
 # Readers.
@@ -150,6 +292,10 @@ def fake_method() -> Callable[..., Method]:
 
     Given `shortest`, the stand-in also turns away a track with fewer samples than that: its
     prepare step raises `AnalysisError` for one. `shortest` is then a third setting.
+
+    Given `assets`, the stand-in declares them as the files it needs, and given
+    `licence_notice`, it declares that as what to say before they are fetched. It never
+    reads a file, and neither of the two is a setting.
     """
 
     def fake_method(
@@ -160,6 +306,8 @@ def fake_method() -> Callable[..., Method]:
         scale: float = 2.0,
         batch_size: int = 8,
         shortest: int | None = None,
+        assets: Sequence[Asset] = (),
+        licence_notice: str = "",
     ) -> Method:
         audio = AudioSpec(sample_rate=8_000, channels=1)
         if shortest is None:
@@ -168,6 +316,8 @@ def fake_method() -> Callable[..., Method]:
                 version=version,
                 audio=audio,
                 batch_size=batch_size,
+                assets=tuple(assets),
+                licence_notice=licence_notice,
                 length=length,
                 scale=scale,
             )
@@ -176,6 +326,8 @@ def fake_method() -> Callable[..., Method]:
             version=version,
             audio=audio,
             batch_size=batch_size,
+            assets=tuple(assets),
+            licence_notice=licence_notice,
             length=length,
             scale=scale,
             shortest=shortest,
@@ -208,6 +360,26 @@ def before_step(
         monkeypatch.setattr(FakeMethod, step, watched)
 
     return before_step
+
+
+@pytest.fixture
+def checked_files(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    """Give a list of the files that were looked at to see whether a method can be used.
+
+    From the moment a test is given this, until it ends, the path of a file is added to the
+    list each time the file is held against the hash pinned for it, in the order of the
+    calls. Whatever asked gets the answer it would have got. The one step that finds which
+    files of a method are not in place does the looking for every caller, so what `download`
+    looks at is on the list as well, and so is a file it has fetched and checks.
+    """
+    checked: list[Path] = []
+
+    def watched(path: Path, sha256: str) -> bool:
+        checked.append(path)
+        return has_hash(path, sha256)
+
+    monkeypatch.setattr("mlx_music_similarity.assets._download.has_hash", watched)
+    return checked
 
 
 @pytest.fixture

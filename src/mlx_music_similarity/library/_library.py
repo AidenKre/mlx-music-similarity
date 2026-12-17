@@ -26,6 +26,7 @@ from mlx_music_similarity.library._reports import (
     SetPathsReport,
 )
 from mlx_music_similarity.library._tracks import TrackState, TrackTable
+from mlx_music_similarity.methods._assets import check_files
 from mlx_music_similarity.methods._base import (
     DEFAULT_METHOD_NAME,
     Method,
@@ -421,8 +422,8 @@ class Library:
         The problems listed under Raises are looked for in that order, and the first one
         found is raised, with the library as it was. A malformed call is turned away also
         when there is no track to analyse, and so is one that is not forced and names another
-        method than the library's. ffmpeg is looked for only when there is a track to
-        analyse. When there is none, the report is empty.
+        method than the library's. ffmpeg and the files of the method are looked for only
+        when there is a track to analyse. When there is none, the report is empty.
 
         When the call is ended early, by Ctrl-C or by an error that is not about one track,
         that is raised and there is no report. The library can be used as before. The tracks
@@ -461,6 +462,11 @@ class Library:
                 package has, whether the call names that method or none.
             MissingDependencyError: If there is a track to analyse and ffmpeg is not
                 installed.
+            MissingWeightsError: If there is a track to analyse and a file that the method
+                needs is not in the folder of the method, or does not hold the contents
+                expected. The files are those of the version of the method that this package
+                has. The message gives the path of each such file, and `download` fetches
+                them.
         """
         if isinstance(workers, bool) or not isinstance(workers, int):
             raise TypeError(f"workers must be an int, not {type(workers).__name__}")
@@ -486,6 +492,9 @@ class Library:
             # method wanted is the library's, and the package has it in another version.
             raise _mismatch(held, None)
         check_default_decoder()
+        # The files are those of the method as this run uses it, so of the version this
+        # package has. They are read here once, and not again for each track.
+        check_files(chosen)
         # Whether the vectors this run gives can stand beside the ones the tracks have. A
         # library that has analysed tracks and no method does not know where their vectors
         # came from. They cannot be shown to come from the method of this run, and may not

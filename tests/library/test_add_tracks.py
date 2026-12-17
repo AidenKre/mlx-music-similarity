@@ -17,12 +17,11 @@ type Kinds = Callable[[AddReport], dict[str | int, type[Exception]]]
 
 
 @pytest.fixture(autouse=True)
-def music(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Work in a folder that holds three files and a folder. There is no `missing.flac` in it."""
+def music(tmp_path: Path) -> None:
+    """Put three files and a folder in the working folder. There is no `missing.flac` in it."""
     for name in ["held.flac", "new.flac", "other.flac"]:
         (tmp_path / name).touch()
     (tmp_path / "albums").mkdir()
-    monkeypatch.chdir(tmp_path)
 
 
 @pytest.fixture

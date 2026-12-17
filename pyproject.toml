@@ -13,6 +13,9 @@ dependencies = [
     "mlx>=0.32.5",
 ]
 
+[project.scripts]
+mlx-music-similarity = "mlx_music_similarity.cli._main:main"
+
 [build-system]
 requires = ["uv_build>=0.9.10,<0.10.0"]
 build-backend = "uv_build"

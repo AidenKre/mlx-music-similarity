@@ -18,7 +18,11 @@ class AudioDecodeError(LibraryError):
 
 
 class AnalysisError(LibraryError):
-    """Audio was decoded, but it was too short or silent to give a usable vector."""
+    """Audio was decoded, but it did not give a usable vector.
+
+    Either the audio was too short or silent, or the vector worked out from it held a value
+    that is not finite, or nothing but zeros.
+    """
 
 
 class MethodMismatchError(LibraryError):

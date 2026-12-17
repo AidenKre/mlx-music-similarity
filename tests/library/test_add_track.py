@@ -17,12 +17,11 @@ type Tracks = Callable[[Library], list[tuple[str | int, Path, TrackState]]]
 
 
 @pytest.fixture(autouse=True)
-def music(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Work in a folder that holds two files and a folder. There is no `missing.flac` in it."""
+def music(tmp_path: Path) -> None:
+    """Put two files and a folder in the working folder. There is no `missing.flac` in it."""
     for name in ["held.flac", "new.flac"]:
         (tmp_path / name).touch()
     (tmp_path / "albums").mkdir()
-    monkeypatch.chdir(tmp_path)
 
 
 @pytest.fixture

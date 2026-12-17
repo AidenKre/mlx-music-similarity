@@ -12,16 +12,15 @@ from mlx_music_similarity import Library
 
 
 @pytest.fixture(autouse=True)
-def music(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Work in a folder that holds four files and a folder."""
+def music(tmp_path: Path) -> None:
+    """Put four files and a folder in the working folder."""
     for name in ["held.flac", "new.flac", "other.flac", "last.flac"]:
         (tmp_path / name).touch()
     (tmp_path / "albums").mkdir()
-    monkeypatch.chdir(tmp_path)
 
 
 def mark_analysed(lib: Library, key: str | int) -> None:
-    """Stand in for analysis, which nothing public can do yet: give one track a vector."""
+    """Stand in for analysis, which these tests have no need to run: give one track a vector."""
     lib._attach_vector(key, mx.array([1.0, 0.0, 0.0]))
 
 

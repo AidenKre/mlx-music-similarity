@@ -15,9 +15,11 @@ waits for it with a time limit, so that a call that never ends fails its test an
 hang the run.
 """
 
+import inspect
 import logging
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Future
 from pathlib import Path
@@ -397,6 +399,70 @@ def test_tracks_per_second_is_zero_when_no_time_passed(clock: StandInClock) -> N
     timings.end()
 
     assert timings.tracks_per_second == about(0.0)
+
+
+def test_tracks_per_second_of_a_run_that_took_less_than_a_second(clock: StandInClock) -> None:
+    timings = RunTimings(clock)
+
+    timings.start(1)
+    for _ in range(3):
+        timings.count_completed()
+    clock.advance(0.5)
+    timings.end()
+
+    assert timings.tracks_per_second == about(6.0)
+
+
+def test_tracks_per_second_is_zero_when_the_clock_went_back(clock: StandInClock) -> None:
+    timings = RunTimings(clock)
+
+    timings.start(1)
+    for _ in range(6):
+        timings.count_completed()
+    clock.advance(-2.0)
+    timings.end()
+
+    assert timings.tracks_per_second == about(0.0)
+
+
+def test_tracks_per_second_is_zero_until_the_run_has_ended(clock: StandInClock) -> None:
+    timings = RunTimings(clock)
+
+    timings.start(1)
+    for _ in range(6):
+        timings.count_completed()
+    clock.advance(4.0)
+
+    assert timings.tracks_per_second == about(0.0)
+
+
+def test_wall_time_may_be_longer_than_the_reading_of_the_clock_at_the_start(
+    clock: StandInClock,
+) -> None:
+    timings = RunTimings(clock)
+
+    timings.start(1)
+    clock.advance(2500.0)
+    timings.end()
+
+    assert timings.wall_seconds == about(2500.0)
+
+
+def test_time_of_a_step_may_be_longer_than_the_reading_of_the_clock_at_its_start(
+    clock: StandInClock,
+) -> None:
+    timings = RunTimings(clock)
+
+    with timings.timed(Stage.COMPUTING):
+        clock.advance(2500.0)
+
+    assert timings.seconds(Stage.COMPUTING) == about(2500.0)
+
+
+def test_clock_that_is_used_when_none_is_given_never_goes_back() -> None:
+    default = inspect.signature(RunTimings).parameters["clock"].default
+
+    assert default is time.perf_counter
 
 
 def test_times_recorded_by_several_threads_at_once_are_all_kept(

@@ -468,23 +468,22 @@ class Library:
                 has. The message gives the path of each such file, and `download` fetches
                 them.
         """
-        # Check the arguments.
+        # 1. Check the arguments.
         if isinstance(workers, bool) or not isinstance(workers, int):
             raise TypeError(f"workers must be an int, not {type(workers).__name__}")
         if not isinstance(force, bool):
             raise TypeError(f"force must be a bool, not {type(force).__name__}")
-        # The method is looked up before the number of workers is, so that an argument of a
-        # wrong type is reported before one with a wrong value.
+        # Looked up before `workers` is checked, so a wrong type comes before a wrong value.
         named = None if method is None else find_method(method)
         if workers < 1:
             raise ValueError(f"workers must be at least 1, not {workers}")
 
-        # Check that the method asked for may be used on this library.
+        # 2. Check that the method asked for may be used on this library.
         held = self.method
         if not force and named is not None and held is not None and named != held:
             raise _mismatch(held, named)
 
-        # Pick the tracks to analyse. With none, there is nothing more to check or do.
+        # 3. Pick the tracks to analyse. With none, there is nothing more to do.
         if force:
             tracks = [(track.key, track.path) for track in self._tracks]
         else:
@@ -492,48 +491,38 @@ class Library:
         if not tracks:
             return AnalyzeReport([], {})
 
-        # Check that the work can be done: the method, ffmpeg and the files of the method.
+        # 4. Check that the work can be done: the method, ffmpeg and the method's files.
         chosen = _method_to_analyze_with(named, held)
         if not force and held is not None and chosen != held:
-            # A named method that is not the library's was turned away further up, so the
-            # method wanted is the library's, and the package has it in another version.
+            # A named method was turned away in step 2, so this is the library's own
+            # method, which the package has in another version.
             raise _mismatch(held, None)
         check_default_decoder()
-        # The files are those of the method as this run uses it, so of the version this
-        # package has. They are read here once, and not again for each track.
+        # Read once here, not again for each track.
         check_files(chosen)
 
-        # Get the library ready. Nothing is changed before this point.
-        # Whether the vectors this run gives can stand beside the ones the tracks have. A
-        # library that has analysed tracks and no method does not know where their vectors
-        # came from. They cannot be shown to come from the method of this run, and may not
-        # even have the length of its vectors, so they count as those of another method.
+        # 5. Get the library ready. Nothing has been changed before this step.
+        # A library with analysed tracks and no method cannot show where its vectors came
+        # from, so they count as another method's.
         same_method = held is not None and chosen == held
         if force and not same_method:
-            # Nothing is discarded before this point, so a call that is turned away leaves
-            # every vector in place. From here on every track is pending, and the library
-            # without a method until `keep` gives it one.
+            # Every track is now pending, and the library has no method until `keep` sets one.
             self._discard_analysis(key for key, _ in tracks)
 
         def keep(key: str | int, vector: mx.array) -> None:
-            # Each vector is stored when the pipeline hands it over, so a run that ends
-            # early keeps the tracks it finished. A library without a method is given the
-            # one of this run with the vector, so that a run which analyses no track leaves
-            # it without. That is also how a forced run brings another method in, having
-            # discarded every vector. Otherwise the library keeps its method: this run's is
-            # equal to it.
+            # Stored as each vector arrives, so a run that ends early keeps what it finished.
+            # A library without a method gets this run's method with its first vector.
             self._renew_vector(key, vector)
             if not same_method:
                 self._method = chosen
 
-        # Do the work.
+        # 6. Do the work.
         failed = dict(analyze_tracks(tracks, chosen, workers, keep, decode=_decoder))
 
-        # Tidy up after the work, and report.
+        # 7. Tidy up, and report.
         if force:
-            # A track that failed still has the vector it had before a forced run with the
-            # method of the library. The pipeline says which tracks failed only here, at the
-            # end of a run, so this is where they lose their vectors, all in one step.
+            # A track that failed kept its old vector until now, because the pipeline
+            # reports failures only at the end of a run.
             self._discard_analysis(failed)
         return AnalyzeReport([key for key, _ in tracks if key not in failed], failed)
 

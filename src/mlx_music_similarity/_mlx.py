@@ -6,7 +6,7 @@ call MLX under strict type checking without a cast of its own.
 
 from collections.abc import Buffer
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 import mlx.core as mx
 
@@ -53,16 +53,30 @@ def to_list[T: (bool, int, float)](array: mx.array, element: type[T]) -> list[T]
     return cast(list[T], array.tolist())
 
 
-def load_safetensors(path: Path) -> tuple[dict[str, mx.array], dict[str, str]]:
+class SafetensorsFile(NamedTuple):
+    """What a safetensors file holds.
+
+    Attributes:
+        arrays: The arrays of the file, by name.
+        metadata: The strings of the file's metadata, by key.
+    """
+
+    arrays: dict[str, mx.array]
+    metadata: dict[str, str]
+
+
+def load_safetensors(path: Path) -> SafetensorsFile:
     """Load a safetensors file as its arrays by name and its metadata strings.
 
     The file is read as safetensors whatever its extension.
     """
     # MLX declares every shape `load` can return; asking for the metadata of a safetensors
     # file always gives this one.
-    return cast(
-        tuple[dict[str, mx.array], dict[str, str]],
-        mx.load(path, format="safetensors", return_metadata=True),
+    return SafetensorsFile(
+        *cast(
+            tuple[dict[str, mx.array], dict[str, str]],
+            mx.load(path, format="safetensors", return_metadata=True),
+        )
     )
 
 

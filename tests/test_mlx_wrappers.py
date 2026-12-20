@@ -75,3 +75,13 @@ def test_safetensors_file_loads_as_arrays_and_metadata_strings(tmp_path: Path) -
     assert arrays["vector"].dtype == mx.float32
     assert arrays["vector"].tolist() == pytest.approx([1.0, 2.0, 3.0], abs=TOLERANCE)
     assert metadata == {"k": "v"}
+
+
+def test_safetensors_file_is_given_as_its_arrays_and_its_metadata_by_name(tmp_path: Path) -> None:
+    path = tmp_path / "saved.safetensors"
+    mx.save_safetensors(str(path), {"vector": mx.array([1.0])}, {"k": "v"})
+
+    loaded = load_safetensors(path)
+
+    assert set(loaded.arrays) == {"vector"}
+    assert loaded.metadata == {"k": "v"}

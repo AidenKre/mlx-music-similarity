@@ -498,8 +498,9 @@ class Library:
             # method, which the package has in another version.
             raise _mismatch(held, None)
         check_default_decoder()
-        # Read once here, not again for each track.
-        check_files(chosen)
+        # Read once here, not for each track. The method computes with the files in the
+        # folder that was checked: found again later, it could be another folder, unchecked.
+        files = check_files(chosen)
 
         # 5. Get the library ready. Nothing has been changed before this step.
         # A library with analysed tracks and no method cannot show where its vectors came
@@ -517,7 +518,7 @@ class Library:
                 self._method = chosen
 
         # 6. Do the work.
-        failed = dict(analyze_tracks(tracks, chosen, workers, keep, decode=_decoder))
+        failed = dict(analyze_tracks(tracks, chosen, workers, keep, decode=_decoder, files=files))
 
         # 7. Tidy up, and report.
         if force:

@@ -251,8 +251,8 @@ class FakeMethod(Method):
         count = samples.shape[0] // self.length
         return samples[: count * self.length].reshape(count, self.length)
 
-    def compute(self, items: mx.array) -> mx.array:
-        """Multiply every value by `scale`."""
+    def compute(self, items: mx.array, files: Path | None = None) -> mx.array:
+        """Multiply every value by `scale`. No file is needed for that, so `files` is ignored."""
         return items * self.scale
 
     def combine(self, results: mx.array) -> mx.array:
@@ -351,11 +351,13 @@ def before_step(
     """
 
     def before_step(step: str, hook: Callable[[mx.array], object]) -> None:
-        inner: Callable[[Method, mx.array], mx.array] = getattr(FakeMethod, step)
+        inner: Callable[..., mx.array] = getattr(FakeMethod, step)
 
-        def watched(self: Method, array: mx.array) -> mx.array:
+        # The compute step is also given the folder of the method's files, which is passed
+        # on as it came. The hook is given the array alone.
+        def watched(self: Method, array: mx.array, *rest: Path | None) -> mx.array:
             hook(array)
-            return inner(self, array)
+            return inner(self, array, *rest)
 
         monkeypatch.setattr(FakeMethod, step, watched)
 

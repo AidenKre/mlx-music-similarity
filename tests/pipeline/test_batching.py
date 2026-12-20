@@ -17,6 +17,7 @@ import math
 import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 
 import mlx.core as mx
 import pytest
@@ -84,8 +85,8 @@ def batches(method: Method, monkeypatch: pytest.MonkeyPatch) -> list[Batch]:
     made: list[Batch] = []
     compute = type(method).compute
 
-    def watched_compute(self: Method, batch: mx.array) -> mx.array:
-        results = compute(self, batch)
+    def watched_compute(self: Method, batch: mx.array, files: Path | None = None) -> mx.array:
+        results = compute(self, batch, files)
         made.append(Batch(batch, results))
         return results
 

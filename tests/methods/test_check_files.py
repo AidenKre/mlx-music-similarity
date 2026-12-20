@@ -93,6 +93,16 @@ def test_each_file_is_looked_at_once_in_the_folder_of_the_method_and_its_version
     assert checked_files == [folder / WEIGHTS_NAME, folder / LABELS_NAME]
 
 
+def test_check_that_passes_returns_the_folder_it_looked_in(
+    fake_method: FakeMethod, place_file: PlaceFile, temporary_cache: Path
+) -> None:
+    method = fake_method(name="tagger", version=3, assets=ASSETS)
+    place_file(method, WEIGHTS_NAME, WEIGHTS)
+    place_file(method, LABELS_NAME, LABELS)
+
+    assert check_files(method) == temporary_cache / "tagger" / "3"
+
+
 # Files that do not.
 
 

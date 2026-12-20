@@ -3,7 +3,7 @@
 Also whether they are there, which is asked before the method is used.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from mlx_music_similarity.assets._cache import method_folder
@@ -75,7 +75,14 @@ def missing_files(method: Method) -> list[Path]:
         than the ones pinned for it, in the order the method declares its files in. It is
         empty when every file is in place.
     """
-    folder = files_folder(method)
+    return _missing_in(method, files_folder(method))
+
+
+def _missing_in(method: Method, folder: Path) -> list[Path]:
+    """Return where each file of `method` belongs in `folder` that is not there as it should be.
+
+    This is `missing_files` for a folder that the caller has found already.
+    """
     return [folder / asset.name for asset in missing_assets(method.assets, folder)]
 
 
@@ -105,7 +112,7 @@ def fetch_files(method: Method, *, agree: Callable[[], None] | None = None) -> b
     )
 
 
-def check_files(method: Method) -> None:
+def check_files(method: Method) -> Path:
     """Make sure that every file `method` needs is on this machine, holding what it should.
 
     The files are looked for in the folder of the cache that belongs to the method at the
@@ -115,22 +122,42 @@ def check_files(method: Method) -> None:
     end. Nothing is fetched and nothing is written, and a method that needs no file passes
     with nothing looked at.
 
+    The folder is found once, at the call. Where it is can change afterwards, with the
+    working folder or the environment, so a caller that goes on to use the files uses the
+    folder returned, which is the one that was checked.
+
     Args:
         method: The method that is about to be used.
+
+    Returns:
+        The folder the files were looked for in.
 
     Raises:
         MissingWeightsError: If a file is not there, cannot be read, or holds other contents
             than the ones pinned for it. The message gives the path of each such file, and
             how the files are fetched.
     """
-    wanting = missing_files(method)
+    folder = files_folder(method)
+    wanting = _missing_in(method, folder)
     if wanting:
-        # One answer covers a file that is not there and one that is damaged, so the message
-        # does not say which of the two it is.
-        listed = "".join(f"\n    {path}" for path in wanting)
-        raise MissingWeightsError(
-            f"the method {method.name!r} cannot be used until its files are in place. "
-            f"Missing, or not holding the contents expected:{listed}\n"
-            f"The command `mlx-music-similarity download {method.name}` fetches what is "
-            f'listed, and so does `mlx_music_similarity.download("{method.name}")` in Python'
-        )
+        raise not_in_place(method.name, wanting)
+    return folder
+
+
+def not_in_place(name: str, paths: Sequence[Path]) -> MissingWeightsError:
+    """Return the error for files of a method that are not in place, which says how to fetch them.
+
+    Args:
+        name: The name of the method.
+        paths: Where each file belongs that is not there, cannot be read, or holds other
+            contents than the ones pinned for it.
+    """
+    # One answer covers a file that is not there and one that is damaged, so the message
+    # does not say which of the two it is.
+    listed = "".join(f"\n    {path}" for path in paths)
+    return MissingWeightsError(
+        f"the method {name!r} cannot be used until its files are in place. "
+        f"Missing, or not holding the contents expected:{listed}\n"
+        f"The command `mlx-music-similarity download {name}` fetches what is "
+        f'listed, and so does `mlx_music_similarity.download("{name}")` in Python'
+    )

@@ -13,6 +13,7 @@ PUBLIC_NAMES = [
     "AnalyzeReport",
     "SetPathsReport",
     "Match",
+    "download",
     "LibraryError",
     "DuplicateKeyError",
     "DuplicatePathError",

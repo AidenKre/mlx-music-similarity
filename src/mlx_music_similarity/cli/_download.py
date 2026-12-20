@@ -4,7 +4,7 @@ import sys
 from collections.abc import Callable
 
 from mlx_music_similarity.errors import MissingWeightsError
-from mlx_music_similarity.methods._assets import fetch_files, files_folder, missing_files
+from mlx_music_similarity.methods._assets import fetch_files, files_folder
 from mlx_music_similarity.methods._base import find_method
 
 # The statuses the command ends with: the files are in place, or they are not.
@@ -47,29 +47,35 @@ def download_command(
         method = find_method(name)
     except ValueError as error:
         return _fail(str(error))
-    folder = files_folder(method)
-    if not missing_files(method):
-        print(f"The files of {method.name} are already in place: {folder}")
-        return _DONE
-    if method.licence_notice:
-        print(method.licence_notice, file=sys.stderr)
-    if not yes:
+
+    def agree() -> None:
+        # Called by the fetch once it has written the notice, and only if a file is to be fetched.
+        if yes:
+            return
         if not is_interactive():
-            return _fail(
+            _fail(
                 f"the input is not a terminal, so the question whether to fetch the files of "
                 f"{method.name} cannot be asked. Nothing was fetched. Add --yes to fetch them "
                 "without the question"
             )
+            raise _Declined
         if not _agrees(ask, f"Fetch the files of {method.name}? [y/N] "):
             print("Nothing was fetched.", file=sys.stderr)
-            return _FAILED
+            raise _Declined
+
     try:
-        # The notice is on the screen by now, so the fetch does not write it again.
-        fetch_files(method, announce=False)
+        fetched = fetch_files(method, agree=agree)
+    except _Declined:
+        return _FAILED
     except (OSError, MissingWeightsError) as error:
         return _fail(str(error))
-    print(f"The files of {method.name} are now in place: {folder}")
+    state = "now" if fetched else "already"
+    print(f"The files of {method.name} are {state} in place: {files_folder(method)}")
     return _DONE
+
+
+class _Declined(Exception):
+    """The files are not to be fetched, and the reason has been written to standard error."""
 
 
 def _agrees(ask: Callable[[str], str], question: str) -> bool:

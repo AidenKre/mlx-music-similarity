@@ -3,6 +3,7 @@
 from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import NamedTuple
 
 import mlx.core as mx
 
@@ -20,6 +21,20 @@ class Flaw(Enum):
     NOT_FINITE = "holds a value that is not finite"
     # No value is anything but zero, which is also so for a vector that has no values.
     ALL_ZERO = "holds nothing but zeros"
+
+
+class Finished[T](NamedTuple):
+    """A track whose items have all been computed, with its vector.
+
+    Attributes:
+        track: Whatever the caller knows the track by, as it was added.
+        vector: The vector of the track, which holds its values.
+        flaw: What is wrong with the vector, or None if it can be used.
+    """
+
+    track: T
+    vector: mx.array
+    flaw: Flaw | None
 
 
 @dataclass
@@ -100,7 +115,7 @@ class Batcher[T]:
         self._tracks.append(_Unfinished(track, items))
         self._waiting += items.shape[0]
 
-    def run_batch(self) -> list[tuple[T, mx.array, Flaw | None]]:
+    def run_batch(self) -> list[Finished[T]]:
         """Compute one batch of the waiting items, and make the vectors of the tracks it ends.
 
         The batch is full if enough items are waiting and holds all of them if not. The
@@ -161,7 +176,7 @@ class Batcher[T]:
         # asks nothing more of MLX.
         mx.eval([vector for _, vector in completed], kept, checks)
         return [
-            (track, vector, _flaw(check))
+            Finished(track, vector, _flaw(check))
             for (track, vector), check in zip(completed, checks, strict=True)
         ]
 

@@ -23,7 +23,7 @@ import pytest
 
 from mlx_music_similarity._mlx import to_list
 from mlx_music_similarity.methods._base import Method
-from mlx_music_similarity.pipeline._batching import Batcher, Flaw
+from mlx_music_similarity.pipeline._batching import Batcher, Finished, Flaw
 
 # The types of the helpers that the conftest file hands out.
 type FakeMethod = Callable[..., Method]
@@ -62,16 +62,14 @@ def about(*values: float) -> object:
     return pytest.approx(list(values), abs=TOLERANCE)
 
 
-def in_numbers(
-    completed: list[tuple[str, mx.array, Flaw | None]],
-) -> list[tuple[str, list[float]]]:
+def in_numbers(completed: list[Finished[str]]) -> list[tuple[str, list[float]]]:
     """Return the completed tracks in the order given, each with its vector as numbers."""
-    return [(track, to_list(vector, float)) for track, vector, _ in completed]
+    return [(done.track, to_list(done.vector, float)) for done in completed]
 
 
-def flaws(completed: list[tuple[str, mx.array, Flaw | None]]) -> list[tuple[str, Flaw | None]]:
+def flaws(completed: list[Finished[str]]) -> list[tuple[str, Flaw | None]]:
     """Return the completed tracks in the order given, each with what is wrong with its vector."""
-    return [(track, flaw) for track, _, flaw in completed]
+    return [(done.track, done.flaw) for done in completed]
 
 
 @pytest.fixture
@@ -596,3 +594,15 @@ def test_batcher_lets_go_of_a_track_once_its_vector_is_made(method: Method) -> N
     del track, completed
     gc.collect()
     assert kept() is None
+
+
+def test_finished_track_is_given_with_its_vector_and_its_flaw_by_name(method: Method) -> None:
+    batcher = Batcher[str](method, 4)
+    batcher.add("a", items(1, 2))
+
+    (finished,) = batcher.run_batch()
+
+    assert finished.track == "a"
+    # The mean of 1 and 2 is 1.5.
+    assert to_list(finished.vector, float) == about(3, 6, 9)
+    assert finished.flaw is None

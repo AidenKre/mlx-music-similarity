@@ -403,10 +403,11 @@ def _compute[T](
         # takes them all and is the last.
         with timings.timed(Stage.COMPUTING):
             completed = batcher.run_batch()
-        for placed, vector, flaw in completed:
-            if flaw is None:
-                on_vector(placed.track, vector)
+        for finished in completed:
+            placed = finished.track
+            if finished.flaw is None:
+                on_vector(placed.track, finished.vector)
                 timings.count_completed()
             else:
-                reason = AnalysisError(f"the vector of {placed.path} {flaw.value}")
+                reason = AnalysisError(f"the vector of {placed.path} {finished.flaw.value}")
                 on_failure(placed.place, placed.track, reason)

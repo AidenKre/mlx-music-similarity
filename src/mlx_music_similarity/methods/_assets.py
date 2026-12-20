@@ -3,6 +3,7 @@
 Also whether they are there, which is asked before the method is used.
 """
 
+from collections.abc import Callable
 from pathlib import Path
 
 from mlx_music_similarity.assets._cache import method_folder
@@ -45,7 +46,7 @@ def download(method: Method | str) -> Path:
             or if the folder cannot be made or written to.
     """
     current = current_version_of(find_method(method))
-    fetch_files(current, announce=True)
+    fetch_files(current)
     return files_folder(current)
 
 
@@ -78,26 +79,30 @@ def missing_files(method: Method) -> list[Path]:
     return [folder / asset.name for asset in missing_assets(method.assets, folder)]
 
 
-def fetch_files(method: Method, *, announce: bool) -> None:
+def fetch_files(method: Method, *, agree: Callable[[], None] | None = None) -> bool:
     """Fetch each file of `method` that is not in place into the folder of the method.
 
-    This is what `download` does once it knows which method is meant, with the licence
-    notice left to the caller's choice: a caller that has shown it to the user already has
-    the files fetched without it, so that the user is not told twice.
+    This is what `download` does once it knows which method is meant. A caller that has the
+    user to ask gives `agree`, which is called after the licence notice of the method was
+    written to standard error and before anything is fetched.
 
     Args:
         method: The method, at the version whose files are meant.
-        announce: Whether to write the licence notice of the method to standard error
-            before the first file is fetched. Nothing is written either way when no file
-            needs fetching.
+        agree: What the user is asked, once. It is called only when a file needs fetching,
+            and whatever it raises comes through as it is, with nothing fetched.
+
+    Returns:
+        Whether any file was fetched: False when every file was in place already, in which
+        case nothing was written either, and `agree` was not called.
 
     Raises:
         MissingWeightsError: If a file that was fetched does not have the contents pinned
             for it. Nothing of it is kept.
         OSError: If a file cannot be fetched, or if the folder cannot be made or written to.
     """
-    notice = method.licence_notice if announce else ""
-    fetch_assets(method.assets, files_folder(method), notice, _fetch)
+    return fetch_assets(
+        method.assets, files_folder(method), method.licence_notice, _fetch, agree=agree
+    )
 
 
 def check_files(method: Method) -> None:

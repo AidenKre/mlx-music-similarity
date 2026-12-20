@@ -98,13 +98,20 @@ def missing_assets(assets: Sequence[Asset], folder: Path) -> list[Asset]:
     return [asset for asset in assets if not has_hash(folder / asset.name, asset.sha256)]
 
 
-def fetch_assets(assets: Sequence[Asset], folder: Path, notice: str, fetch: Fetcher) -> None:
+def fetch_assets(
+    assets: Sequence[Asset],
+    folder: Path,
+    notice: str,
+    fetch: Fetcher,
+    *,
+    agree: Callable[[], None] | None = None,
+) -> bool:
     """Make sure that the file of every asset is in `folder`, holding the bytes pinned for it.
 
     A file that is there and intact is left alone. If every file is, nothing is fetched,
-    nothing is written anywhere and the folder is not made. Otherwise the folder is made if
-    need be, the notice is written to standard error, and each file that is missing or not
-    intact is fetched, in the order of the assets.
+    nothing is written anywhere and the folder is not made. Otherwise the notice is written
+    to standard error, `agree` is called if there is one, the folder is made if need be, and
+    each file that is missing or not intact is fetched, in the order of the assets.
 
     A file is fetched under another name in the same folder and checked there. It is given
     the name of its asset, in one step, only once it has passed, and what was fetched is
@@ -118,6 +125,12 @@ def fetch_assets(assets: Sequence[Asset], folder: Path, notice: str, fetch: Fetc
         notice: What to tell the user before anything is fetched, on a line of its own.
             Nothing is written for an empty one.
         fetch: What fetches a file from its address.
+        agree: What the user is asked, once, after the notice and before anything is fetched
+            or written. It is called only when a file is to be fetched. Whatever it raises
+            comes through as it is, with nothing fetched and the folder not made.
+
+    Returns:
+        Whether any file was fetched: False when every file was there and intact already.
 
     Raises:
         MissingWeightsError: If what was fetched for an asset does not have the hash pinned
@@ -127,12 +140,15 @@ def fetch_assets(assets: Sequence[Asset], folder: Path, notice: str, fetch: Fetc
     """
     wanted = missing_assets(assets, folder)
     if not wanted:
-        return
-    folder.mkdir(parents=True, exist_ok=True)
+        return False
     if notice:
         print(notice, file=sys.stderr)
+    if agree is not None:
+        agree()
+    folder.mkdir(parents=True, exist_ok=True)
     for asset in wanted:
         _fetch_into_place(asset, folder, fetch)
+    return True
 
 
 def _fetch_into_place(asset: Asset, folder: Path, fetch: Fetcher) -> None:

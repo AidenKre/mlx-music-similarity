@@ -325,3 +325,56 @@ def test_empty_notice_is_not_written(
 
     printed = capsys.readouterr()
     assert (printed.out, printed.err) == ("", "")
+
+
+def test_fetching_reports_that_files_were_fetched(
+    tmp_path: Path, stand_in_fetcher: StandInFetcher
+) -> None:
+    fetch, _ = stand_in_fetcher({ADDRESS: CONTENT})
+
+    assert fetch_assets([ASSET], tmp_path, NOTICE, fetch) is True
+
+
+def test_nothing_to_fetch_is_reported_as_nothing_fetched(tmp_path: Path) -> None:
+    (tmp_path / NAME).write_bytes(CONTENT)
+
+    assert fetch_assets([ASSET], tmp_path, NOTICE, never_fetch) is False
+
+
+def test_agreement_is_asked_after_the_notice_and_before_the_fetch(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], stand_in_fetcher: StandInFetcher
+) -> None:
+    fetch, fetched = stand_in_fetcher({ADDRESS: CONTENT})
+    seen: list[tuple[str, list[str]]] = []
+
+    def agree() -> None:
+        seen.append((capsys.readouterr().err, list(fetched)))
+
+    fetch_assets([ASSET], tmp_path, NOTICE, fetch, agree=agree)
+
+    assert seen == [(NOTICE + "\n", [])]
+
+
+def test_agreement_is_not_asked_when_every_file_is_there_and_intact(tmp_path: Path) -> None:
+    (tmp_path / NAME).write_bytes(CONTENT)
+
+    def agree() -> None:
+        raise AssertionError("agreement was asked")
+
+    fetch_assets([ASSET], tmp_path, NOTICE, never_fetch, agree=agree)
+
+
+def test_agreement_that_raises_stops_the_fetch_and_leaves_the_folder_unmade(
+    tmp_path: Path, stand_in_fetcher: StandInFetcher
+) -> None:
+    folder = tmp_path / "fake" / "1"
+    fetch, fetched = stand_in_fetcher({ADDRESS: CONTENT})
+
+    def refuse() -> None:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        fetch_assets([ASSET], folder, NOTICE, fetch, agree=refuse)
+
+    assert fetched == []
+    assert list(tmp_path.iterdir()) == []

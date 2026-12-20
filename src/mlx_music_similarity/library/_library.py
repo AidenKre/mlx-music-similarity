@@ -468,6 +468,7 @@ class Library:
                 has. The message gives the path of each such file, and `download` fetches
                 them.
         """
+        # Check the arguments.
         if isinstance(workers, bool) or not isinstance(workers, int):
             raise TypeError(f"workers must be an int, not {type(workers).__name__}")
         if not isinstance(force, bool):
@@ -477,15 +478,21 @@ class Library:
         named = None if method is None else find_method(method)
         if workers < 1:
             raise ValueError(f"workers must be at least 1, not {workers}")
+
+        # Check that the method asked for may be used on this library.
         held = self.method
         if not force and named is not None and held is not None and named != held:
             raise _mismatch(held, named)
+
+        # Pick the tracks to analyse. With none, there is nothing more to check or do.
         if force:
             tracks = [(track.key, track.path) for track in self._tracks]
         else:
             tracks = list(self.pending().items())
         if not tracks:
             return AnalyzeReport([], {})
+
+        # Check that the work can be done: the method, ffmpeg and the files of the method.
         chosen = _method_to_analyze_with(named, held)
         if not force and held is not None and chosen != held:
             # A named method that is not the library's was turned away further up, so the
@@ -495,6 +502,8 @@ class Library:
         # The files are those of the method as this run uses it, so of the version this
         # package has. They are read here once, and not again for each track.
         check_files(chosen)
+
+        # Get the library ready. Nothing is changed before this point.
         # Whether the vectors this run gives can stand beside the ones the tracks have. A
         # library that has analysed tracks and no method does not know where their vectors
         # came from. They cannot be shown to come from the method of this run, and may not
@@ -517,7 +526,10 @@ class Library:
             if not same_method:
                 self._method = chosen
 
+        # Do the work.
         failed = dict(analyze_tracks(tracks, chosen, workers, keep, decode=_decoder))
+
+        # Tidy up after the work, and report.
         if force:
             # A track that failed still has the vector it had before a forced run with the
             # method of the library. The pipeline says which tracks failed only here, at the

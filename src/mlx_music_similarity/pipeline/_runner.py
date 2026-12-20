@@ -5,7 +5,7 @@ from contextlib import suppress
 from operator import itemgetter
 from pathlib import Path
 from threading import Lock, Thread
-from typing import Protocol
+from typing import NamedTuple, Protocol
 
 import mlx.core as mx
 
@@ -82,9 +82,20 @@ _TRACK_ERRORS = (
     AnalysisError,
 )
 
-# A track as it goes from thread to thread: its place among the tracks given, what identifies
-# it, and where its file is. The place puts a failure in order, and the file is named in one.
-type _Placed[T] = tuple[int, T, Path]
+
+class _Placed[T](NamedTuple):
+    """A track as it goes from thread to thread.
+
+    The place puts a failure in order, and the file is named in one.
+    """
+
+    # Its place among the tracks given.
+    place: int
+    # What identifies it.
+    track: T
+    # Where its file is.
+    path: Path
+
 
 # How many full batches of items the queue takes before the decoding threads have to wait
 # for the computing to catch up. This is a provisional number: the right one has to be found
@@ -127,7 +138,9 @@ class _Decoders[T]:
         # The lock guards the five fields below.
         self._lock = Lock()
         # The tracks no thread has taken yet, each with its place among the tracks given.
-        self._remaining = enumerate(tracks)
+        self._remaining = (
+            _Placed(place, track, path) for place, (track, path) in enumerate(tracks)
+        )
         # Whether the run was stopped, after which no thread takes a track.
         self._stopped = False
         # How many of the threads have not ended yet.
@@ -195,12 +208,11 @@ class _Decoders[T]:
     def _work(self) -> None:
         """Decode and prepare one track after another until none is left. A thread runs this."""
         try:
-            while (taken := self._next()) is not None:
-                place, (track, path) = taken
+            while (placed := self._next()) is not None:
                 try:
-                    items = self._prepared(path)
+                    items = self._prepared(placed.path)
                 except _TRACK_ERRORS as error:
-                    self.fail(place, track, error)
+                    self.fail(placed.place, placed.track, error)
                 except BaseException as error:
                     # Such an error need not say which file it came up on, and nothing else
                     # does. The note is shown with it, and leaves its type and words alone.
@@ -208,11 +220,13 @@ class _Decoders[T]:
                     # note must not be raised in its place. An error object that is raised
                     # more than once gets a note each time, which is left as it is.
                     with suppress(Exception):
-                        error.add_note(f"raised on a decoding thread, which had {path} in hand")
+                        error.add_note(
+                            f"raised on a decoding thread, which had {placed.path} in hand"
+                        )
                     raise
                 else:
                     with self._timings.timed(Stage.WAITING_TO_PUT):
-                        self._queue.put(((place, track, path), items), items.shape[0])
+                        self._queue.put((placed, items), count=items.shape[0])
         except (QueueAbortedError, RunStoppedError):
             # The run was stopped, and whichever thread stopped it has the reason for it.
             pass
@@ -230,7 +244,7 @@ class _Decoders[T]:
             if last:
                 self._queue.close()
 
-    def _next(self) -> tuple[int, tuple[T, Path]] | None:
+    def _next(self) -> _Placed[T] | None:
         """Take the next track that no thread has taken, with its place.
 
         None is returned at the end, and from the moment the run is stopped.
@@ -377,9 +391,10 @@ def _compute[T](
         # takes them all and is the last.
         with timings.timed(Stage.COMPUTING):
             completed = batcher.run_batch()
-        for (place, track, path), vector, flaw in completed:
+        for placed, vector, flaw in completed:
             if flaw is None:
-                on_vector(track, vector)
+                on_vector(placed.track, vector)
                 timings.count_completed()
             else:
-                on_failure(place, track, AnalysisError(f"the vector of {path} {flaw.value}"))
+                reason = AnalysisError(f"the vector of {placed.path} {flaw.value}")
+                on_failure(placed.place, placed.track, reason)

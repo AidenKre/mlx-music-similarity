@@ -7,6 +7,7 @@ from importlib.metadata import version
 from itertools import accumulate, pairwise
 from pathlib import Path
 from secrets import token_hex
+from typing import NamedTuple
 
 import mlx.core as mx
 
@@ -147,7 +148,21 @@ def write_library(
     _replace_file(path, arrays, metadata)
 
 
-def read_library(path: Path) -> tuple[TrackTable, mx.array, Method | None]:
+class LibraryFile(NamedTuple):
+    """What a library file holds, as `read_library` gives it.
+
+    Attributes:
+        tracks: The tracks, in the order of the file.
+        vectors: The vectors of the analysed tracks, one to a line.
+        method: The method the header records, or None if it records none.
+    """
+
+    tracks: TrackTable
+    vectors: mx.array
+    method: Method | None
+
+
+def read_library(path: Path) -> LibraryFile:
     """Read the library that `write_library` wrote to the file at `path`.
 
     The paths of the tracks are taken as the file gives them: nothing is looked up in the
@@ -205,7 +220,7 @@ def read_library(path: Path) -> tuple[TrackTable, mx.array, Method | None]:
     if missing:
         raise LibraryFormatError(f"{path} lacks these arrays: {', '.join(missing)}")
     try:
-        return *_rebuilt(arrays), _recorded_method(metadata["method"])
+        return LibraryFile(*_rebuilt(arrays), _recorded_method(metadata["method"]))
     except Exception as error:
         raise LibraryFormatError(f"{path} does not hold a library: {error}") from error
 

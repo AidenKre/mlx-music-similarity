@@ -812,3 +812,14 @@ def test_file_with_an_array_of_another_number_of_dimensions_is_refused(
 
     with pytest.raises(LibraryFormatError, match="does not hold a library"):
         read_library(saved(tmp_path, arrays, metadata))
+
+
+def test_library_is_read_as_its_tracks_its_vectors_and_its_method_by_name(tmp_path: Path) -> None:
+    target = tmp_path / "library"
+    write_library(target, some_tracks(), some_vectors(), method=None)
+
+    loaded = read_library(target)
+
+    assert isinstance(loaded.tracks, TrackTable)
+    assert loaded.vectors.shape == some_vectors().shape
+    assert loaded.method is None

@@ -12,6 +12,7 @@ import math
 import re
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import mlx.core as mx
 import pytest
@@ -38,7 +39,9 @@ from tools.discogs_effnet._report import (
     compare_rankings,
     compare_samples,
     cosine_distances,
+    describe_commit,
     detect_offset,
+    end_of_track_files,
     format_bands,
     format_forms,
     format_groups,
@@ -52,17 +55,23 @@ from tools.discogs_effnet._report import (
     format_spectrograms,
     format_summary,
     format_vectors,
+    frames_of,
     group_errors,
     match_arrays,
     nearest_first,
     nearest_recording,
     pairwise_cosine_distances,
+    patches_of,
     rank_correlation,
     relative_error,
+    repeated,
     report_passes,
+    same_name_problems,
     shared_frames,
     source_of,
+    spectrogram_key,
     statistics,
+    worst_file_error,
     worst_of,
     worst_place,
 )
@@ -88,6 +97,7 @@ HEADER = Header(
         "MLX": "0.32.5",
         "mlx-music-similarity": "0.1.0",
     },
+    package_commit="0123abcd, as committed",
     method_name="discogs-effnet",
     method_version=1,
     ffmpeg="8.0",
@@ -313,6 +323,15 @@ def tone(count: int, period: int) -> mx.array:
     return mx.sin(mx.arange(count) * (2 * math.pi / period))
 
 
+def compared(
+    values: mx.array, reference: mx.array, *, max_shift: int, stretch: int
+) -> SampleComparison:
+    """Compare two versions of the samples of a file named "a.flac", four samples to a second."""
+    return compare_samples(
+        "a.flac", values, reference, sample_rate=SAMPLE_RATE, max_shift=max_shift, stretch=stretch
+    )
+
+
 # The error between two arrays.
 
 
@@ -344,6 +363,20 @@ def test_arrays_that_agree_have_no_error() -> None:
 
     assert error.euclidean == 0.0
     assert error.maximum == 0.0
+
+
+def test_error_of_values_that_hold_one_that_is_not_a_number_is_not_a_number() -> None:
+    error = relative_error(mx.array([3.0, math.nan]), mx.array(REFERENCE))
+
+    assert error.euclidean == pytest.approx(math.nan, nan_ok=True)
+    assert error.maximum == pytest.approx(math.nan, nan_ok=True)
+
+
+def test_arrays_that_are_not_a_number_at_the_same_place_do_not_agree_there() -> None:
+    error = relative_error(mx.array([3.0, math.nan]), mx.array([3.0, math.nan]))
+
+    assert error.euclidean == pytest.approx(math.nan, nan_ok=True)
+    assert error.maximum == pytest.approx(math.nan, nan_ok=True)
 
 
 def test_values_too_small_to_square_in_float32_are_not_taken_for_zeros() -> None:
@@ -806,6 +839,146 @@ def test_file_named_without_a_double_underscore_is_its_own_source() -> None:
     assert source_of("jazz_mono.flac") == "jazz_mono.flac"
 
 
+# The frames of some samples, and the patches of some frames.
+
+
+def test_frames_of_samples_are_their_number_over_the_hop_rounded_up() -> None:
+    assert [frames_of(samples, hop=4) for samples in (7, 8, 9)] == [2, 2, 3]
+
+
+def test_no_samples_have_no_frames() -> None:
+    assert frames_of(0, hop=4) == 0
+
+
+def test_patches_of_frames_start_a_step_apart_and_take_whole_patches_only() -> None:
+    assert [patches_of(frames, size=3, step=2) for frames in (3, 4, 5, 6, 7)] == [1, 1, 2, 2, 3]
+
+
+def test_frames_that_do_not_fill_a_patch_have_no_patches() -> None:
+    assert [patches_of(frames, size=3, step=2) for frames in (0, 2)] == [0, 0]
+
+
+# The audio files the script makes to test the end of a track. The numbers are small ones:
+# a frame every 4 samples, patches of 3 frames 2 apart, at rates of 4 and 6 samples a
+# second.
+
+
+def end_of_track() -> list[tuple[int, int]]:
+    """Give the sample rate and the number of samples of each file, for two patches."""
+    files = end_of_track_files(sample_rate=4, other_rate=6, hop=4, size=3, step=2, patches=2)
+    return [(file.sample_rate, file.samples) for file in files]
+
+
+def test_end_of_track_files_are_forms_of_one_recording_under_names_of_their_own() -> None:
+    files = end_of_track_files(sample_rate=4, other_rate=6, hop=4, size=3, step=2, patches=2)
+
+    assert len({source_of(file.name) for file in files}) == 1
+    assert repeated([file.name for file in files]) == []
+    assert len(files) == 3
+
+
+def test_first_end_of_track_file_has_no_frame_to_spare_and_loses_a_patch_with_a_sample() -> None:
+    (rate, samples), _spare, _resampled = end_of_track()
+
+    assert rate == 4
+    assert patches_of(frames_of(samples, hop=4), size=3, step=2) == 2
+    # Two patches take 3 + 2 frames, and these samples make no more.
+    assert frames_of(samples, hop=4) == 5
+    assert frames_of(samples - 1, hop=4) == 4
+    assert patches_of(4, size=3, step=2) == 1
+
+
+def test_second_end_of_track_file_has_all_but_one_frame_of_a_patch_more() -> None:
+    _exact, (rate, samples), _resampled = end_of_track()
+
+    assert rate == 4
+    assert frames_of(samples, hop=4) == 5 + 1
+    assert patches_of(6, size=3, step=2) == 2
+    assert patches_of(frames_of(samples + 1, hop=4), size=3, step=2) == 3
+
+
+def test_third_end_of_track_file_resamples_to_a_length_between_two_numbers_of_patches() -> None:
+    _exact, _spare, (rate, samples) = end_of_track()
+
+    assert rate == 6
+    resampled = samples * 4 / 6
+    assert not resampled.is_integer()
+    assert patches_of(frames_of(math.floor(resampled), hop=4), size=3, step=2) == 1
+    assert patches_of(frames_of(math.ceil(resampled), hop=4), size=3, step=2) == 2
+
+
+def test_end_of_track_files_for_the_method_and_audio_at_44100_hz_have_these_lengths() -> None:
+    files = end_of_track_files(
+        sample_rate=16000, other_rate=44100, hop=256, size=128, step=62, patches=4
+    )
+
+    assert [(file.name, file.sample_rate, file.samples) for file in files] == [
+        ("end-of-track__16000_no_spare_frame.flac", 16000, 80129),
+        ("end-of-track__16000_61_spare_frames.flac", 16000, 96000),
+        ("end-of-track__44100_resampled.flac", 44100, 220853),
+    ]
+
+
+def test_end_of_track_files_need_a_rate_that_does_not_resample_to_whole_samples() -> None:
+    with pytest.raises(ValueError, match="4 samples a second"):
+        end_of_track_files(sample_rate=4, other_rate=4, hop=4, size=3, step=2, patches=2)
+
+
+# The names that more than one file has.
+
+
+def test_name_that_two_files_have_is_repeated() -> None:
+    assert repeated(["jazz.flac", "piano.flac", "jazz.flac"]) == ["jazz.flac"]
+
+
+def test_names_that_are_all_different_have_none_repeated() -> None:
+    assert repeated(["jazz.flac", "piano.flac", "choir.mp3"]) == []
+
+
+def test_name_that_three_files_have_is_given_once() -> None:
+    assert repeated(["jazz.flac", "jazz.flac", "jazz.flac"]) == ["jazz.flac"]
+
+
+def test_repeated_names_come_in_the_order_they_were_first_given_in() -> None:
+    names = ["piano.flac", "jazz.flac", "choir.mp3", "jazz.flac", "piano.flac"]
+
+    assert repeated(names) == ["piano.flac", "jazz.flac"]
+
+
+def test_forms_of_one_recording_under_different_names_are_not_repeated() -> None:
+    assert repeated(["jazz__mono.flac", "jazz__stereo.flac", "jazz__mono.mp3"]) == []
+
+
+def test_no_names_have_none_repeated() -> None:
+    assert repeated([]) == []
+
+
+# What is wrong with files that share a name.
+
+
+def test_two_paths_of_one_name_are_one_problem_that_names_both_paths() -> None:
+    paths = [Path("44100/jazz.flac"), Path("piano.flac"), Path("48000/jazz.flac")]
+
+    assert same_name_problems(paths) == [
+        "more than one audio file is named jazz.flac (44100/jazz.flac, 48000/jazz.flac): "
+        "the report tells the files apart by their names, so each needs a name of its own"
+    ]
+
+
+def test_paths_that_are_named_apart_are_no_problem() -> None:
+    paths = [Path("44100/jazz.flac"), Path("44100/piano.flac"), Path("48000/choir.mp3")]
+
+    assert same_name_problems(paths) == []
+
+
+def test_path_given_twice_is_a_problem_like_two_files_of_its_name() -> None:
+    (problem,) = same_name_problems([Path("music/jazz.flac"), Path("music/jazz.flac")])
+
+    assert problem.startswith(
+        "more than one audio file is named jazz.flac (music/jazz.flac, music/jazz.flac)"
+    )
+
+
 # Places put in order, the nearest first.
 
 
@@ -902,6 +1075,14 @@ def test_first_three_are_not_the_same_when_two_of_them_change_places() -> None:
     assert not ranking.same_first_three
 
 
+def test_first_three_are_not_the_same_when_only_the_third_is_another_file() -> None:
+    # About place 0 the order is 2, 1, 3, 4 in one version and 2, 1, 4, 3 in the other.
+    ranking = compare_rankings([0.0, 0.2, 0.1, 0.3, 0.4], [0.0, 0.2, 0.1, 0.4, 0.3], place=0)
+
+    assert ranking.same_nearest
+    assert not ranking.same_first_three
+
+
 def test_ranking_comes_with_the_rank_correlation_of_the_other_files() -> None:
     # The other files are at places 1, 2 and 3. One of their three pairs is in another
     # order in the second version.
@@ -993,6 +1174,30 @@ def test_number_that_is_not_a_number_leaves_no_worst_wherever_it_stands(place: i
 
 def test_no_numbers_have_no_worst() -> None:
     assert worst_of({}) == (None, "there is none")
+
+
+# The number the spectrogram check is judged by.
+
+
+def test_spectrogram_of_the_patches_of_every_file_is_judged_by_its_error() -> None:
+    key = spectrogram_key(3e-06, [], quantity="relative error")
+
+    assert key == (3e-06, "relative error")
+
+
+def test_file_whose_patches_differ_leaves_the_spectrogram_no_number_and_is_named() -> None:
+    key = spectrogram_key(3e-06, ["jazz.flac"], quantity="relative error")
+
+    assert key == (None, "relative error (jazz.flac: not the spectrogram of the method's patches)")
+
+
+def test_first_given_of_the_files_whose_patches_differ_is_the_one_named() -> None:
+    key = spectrogram_key(3e-06, ["piano.flac", "jazz.flac"], quantity="relative error")
+
+    assert key == (
+        None,
+        "relative error (piano.flac: not the spectrogram of the method's patches)",
+    )
 
 
 # The verdict of a check.
@@ -1154,6 +1359,32 @@ def test_offset_of_identical_signals_that_repeat_is_zero() -> None:
     assert detect_offset(signal, signal, max_shift=512, stretch=4096) == 0
 
 
+def test_shift_that_fits_half_the_margin_worse_than_the_best_fits_as_well_as_the_best() -> None:
+    # The stretch is the 64 samples from 16 on, and the values are the tone made 2.31%
+    # louder from sample 64 on. Laid 16 samples back, the stretch has the tone alone under
+    # it and fits fully. Laid in step, it has the louder samples under its last quarter,
+    # which takes 5e-05 off the correlation: half of the 1e-04 within which shifts fit
+    # alike, and fifty times what rounding moves a correlation by.
+    reference = tone(96, period=8)
+    values = mx.where(mx.arange(96) < 64, 1.0, 1.0231) * reference
+
+    assert detect_offset(values, reference, max_shift=16, stretch=64) == 0
+
+
+def test_offset_is_not_drawn_to_a_shift_where_the_values_are_much_louder() -> None:
+    # The stretch is the 4096 samples from 7952 on. Right after where it ends, the values
+    # hold its last 512 samples once more, a hundred times as loud. Laid 512 samples on, the
+    # stretch has those under its own last 512, and the products there alone add up to
+    # twelve times those of the whole stretch laid in step. Taken over the size of what is
+    # under the stretch, the fit in step is the better one by far.
+    signal = noise(20000)
+    place = mx.arange(20000)
+    loud = 100 * mx.concatenate([mx.zeros((512,)), signal[:-512]])
+    values = mx.where((place >= 12048) & (place < 12560), loud, signal)
+
+    assert detect_offset(values, signal, max_shift=512, stretch=4096) == 0
+
+
 def test_offset_between_shifts_that_fit_alike_either_way_is_the_positive_one() -> None:
     # Half a turn on and half a turn back are the same for a tone.
     signal = tone(20000, period=100)
@@ -1181,6 +1412,28 @@ def test_silent_reference_has_no_offset() -> None:
 
 def test_silent_values_have_no_offset() -> None:
     assert detect_offset(mx.zeros((20000,)), noise(20000), max_shift=512, stretch=4096) is None
+
+
+@pytest.mark.parametrize("holed", ["the values", "the reference", "both"])
+def test_signals_with_a_sample_that_is_not_a_number_have_no_offset(holed: str) -> None:
+    # The values have the signal 5 samples late, so an offset of 0 would be wrong as well.
+    signal = noise(20000)
+    hole = mx.where(mx.arange(20000) == 10000, math.nan, 0.0)
+    values = mx.concatenate([mx.zeros((5,)), signal[:-5]])
+    if holed != "the reference":
+        values = values + hole
+    reference = signal + hole if holed != "the values" else signal
+
+    assert detect_offset(values, reference, max_shift=512, stretch=4096) is None
+
+
+@pytest.mark.parametrize("holed", ["the values", "the reference"])
+def test_signals_with_an_infinite_sample_have_no_offset(holed: str) -> None:
+    signal = noise(20000)
+    spiked = mx.where(mx.arange(20000) == 10000, math.inf, signal)
+    values, reference = (spiked, signal) if holed == "the values" else (signal, spiked)
+
+    assert detect_offset(values, reference, max_shift=512, stretch=4096) is None
 
 
 def test_values_that_are_silent_at_some_of_the_shifts_are_fitted_at_the_others() -> None:
@@ -1273,28 +1526,14 @@ def test_sample_comparison_gives_how_many_samples_each_version_has() -> None:
 
 
 def test_sample_comparison_gives_the_offset_and_how_many_samples_it_leaves_to_compare() -> None:
-    comparison = compare_samples(
-        "a.flac",
-        mx.array([9.0, *SAMPLES]),
-        mx.array(SAMPLES),
-        sample_rate=SAMPLE_RATE,
-        max_shift=1,
-        stretch=8,
-    )
+    comparison = compared(mx.array([9.0, *SAMPLES]), mx.array(SAMPLES), max_shift=1, stretch=8)
 
     assert comparison.offset == 1
     assert comparison.compared == 12
 
 
 def test_copy_that_is_only_shifted_has_no_error_once_aligned() -> None:
-    comparison = compare_samples(
-        "a.flac",
-        mx.array(SAMPLES[1:]),
-        mx.array(SAMPLES),
-        sample_rate=SAMPLE_RATE,
-        max_shift=1,
-        stretch=8,
-    )
+    comparison = compared(mx.array(SAMPLES[1:]), mx.array(SAMPLES), max_shift=1, stretch=8)
 
     assert comparison.offset == -1
     assert comparison.compared == 11
@@ -1302,14 +1541,7 @@ def test_copy_that_is_only_shifted_has_no_error_once_aligned() -> None:
 
 
 def test_sample_comparison_gives_the_error_over_the_samples_compared() -> None:
-    comparison = compare_samples(
-        "a.flac",
-        mx.array([9.0, *CHANGED]),
-        mx.array(SAMPLES),
-        sample_rate=SAMPLE_RATE,
-        max_shift=1,
-        stretch=8,
-    )
+    comparison = compared(mx.array([9.0, *CHANGED]), mx.array(SAMPLES), max_shift=1, stretch=8)
 
     assert comparison.error is not None
     assert comparison.error.euclidean == pytest.approx(2 / math.sqrt(70), abs=TOLERANCE)
@@ -1320,14 +1552,7 @@ def test_sample_comparison_gives_the_largest_difference_and_its_time_in_the_refe
     # The values lack the first two samples of the reference, so the one that was changed,
     # the fourth of the reference, is the second of the samples compared. Four samples to
     # a second put the fourth sample three quarters of a second in.
-    comparison = compare_samples(
-        "a.flac",
-        mx.array(CHANGED[2:]),
-        mx.array(SAMPLES),
-        sample_rate=SAMPLE_RATE,
-        max_shift=2,
-        stretch=5,
-    )
+    comparison = compared(mx.array(CHANGED[2:]), mx.array(SAMPLES), max_shift=2, stretch=5)
 
     assert comparison.offset == -2
     assert comparison.largest_difference == pytest.approx(2.0, abs=TOLERANCE)
@@ -1335,42 +1560,29 @@ def test_sample_comparison_gives_the_largest_difference_and_its_time_in_the_refe
 
 
 def test_time_of_the_largest_difference_is_not_moved_by_an_offset_of_the_values() -> None:
-    comparison = compare_samples(
-        "a.flac",
-        mx.array([9.0, *CHANGED]),
-        mx.array(SAMPLES),
-        sample_rate=SAMPLE_RATE,
-        max_shift=1,
-        stretch=8,
-    )
+    comparison = compared(mx.array([9.0, *CHANGED]), mx.array(SAMPLES), max_shift=1, stretch=8)
 
     assert comparison.largest_difference_at == pytest.approx(0.75, abs=TOLERANCE)
 
 
 def test_peak_of_each_version_is_taken_over_all_its_samples_without_their_signs() -> None:
     # The 9 is not among the samples compared, and the 4 of the reference is negative.
-    comparison = compare_samples(
-        "a.flac",
-        mx.array([9.0, *SAMPLES]),
-        mx.array(SAMPLES),
-        sample_rate=SAMPLE_RATE,
-        max_shift=1,
-        stretch=8,
-    )
+    comparison = compared(mx.array([9.0, *SAMPLES]), mx.array(SAMPLES), max_shift=1, stretch=8)
 
     assert comparison.port_peak == pytest.approx(9.0, abs=TOLERANCE)
     assert comparison.reference_peak == pytest.approx(4.0, abs=TOLERANCE)
 
 
+def test_peak_of_the_reference_is_taken_over_its_samples_past_the_end_of_the_port_as_well() -> None:
+    # The reference has one sample more than the port, the 9, which is not compared.
+    comparison = compared(mx.array(SAMPLES), mx.array([*SAMPLES, 9.0]), max_shift=1, stretch=8)
+
+    assert comparison.compared == 12
+    assert comparison.reference_peak == pytest.approx(9.0, abs=TOLERANCE)
+
+
 def test_version_that_is_only_louder_correlates_fully_and_has_an_error() -> None:
-    comparison = compare_samples(
-        "a.flac",
-        2 * mx.array(SAMPLES),
-        mx.array(SAMPLES),
-        sample_rate=SAMPLE_RATE,
-        max_shift=1,
-        stretch=8,
-    )
+    comparison = compared(2 * mx.array(SAMPLES), mx.array(SAMPLES), max_shift=1, stretch=8)
 
     assert comparison.correlation_shortfall == pytest.approx(0.0, abs=TOLERANCE)
     assert comparison.error is not None
@@ -1379,13 +1591,8 @@ def test_version_that_is_only_louder_correlates_fully_and_has_an_error() -> None
 
 def test_correlation_shortfall_is_one_less_the_correlation_of_the_samples_compared() -> None:
     # Each has a mean of 0, and their products add up to 0, so they do not correlate.
-    comparison = compare_samples(
-        "a.flac",
-        mx.array([1.0, 1.0, -1.0, -1.0]),
-        mx.array([1.0, -1.0, 1.0, -1.0]),
-        sample_rate=SAMPLE_RATE,
-        max_shift=0,
-        stretch=4,
+    comparison = compared(
+        mx.array([1.0, 1.0, -1.0, -1.0]), mx.array([1.0, -1.0, 1.0, -1.0]), max_shift=0, stretch=4
     )
 
     assert comparison.correlation_shortfall == pytest.approx(1.0, abs=TOLERANCE)
@@ -1393,13 +1600,8 @@ def test_correlation_shortfall_is_one_less_the_correlation_of_the_samples_compar
 
 def test_correlation_is_taken_about_the_mean_of_each_version() -> None:
     # Without its mean of 10, the first is the second.
-    comparison = compare_samples(
-        "a.flac",
-        mx.array([11.0, 9.0, 11.0, 9.0]),
-        mx.array([1.0, -1.0, 1.0, -1.0]),
-        sample_rate=SAMPLE_RATE,
-        max_shift=0,
-        stretch=4,
+    comparison = compared(
+        mx.array([11.0, 9.0, 11.0, 9.0]), mx.array([1.0, -1.0, 1.0, -1.0]), max_shift=0, stretch=4
     )
 
     assert comparison.correlation_shortfall == pytest.approx(0.0, abs=TOLERANCE)
@@ -1407,14 +1609,7 @@ def test_correlation_is_taken_about_the_mean_of_each_version() -> None:
 
 def test_versions_with_no_offset_to_find_are_compared_as_they_are() -> None:
     # They are too short for a shift of 512 samples to be looked for.
-    comparison = compare_samples(
-        "a.flac",
-        mx.array(CHANGED),
-        mx.array(SAMPLES),
-        sample_rate=SAMPLE_RATE,
-        max_shift=512,
-        stretch=4096,
-    )
+    comparison = compared(mx.array(CHANGED), mx.array(SAMPLES), max_shift=512, stretch=4096)
 
     assert comparison.offset is None
     assert comparison.compared == 12
@@ -1424,14 +1619,7 @@ def test_versions_with_no_offset_to_find_are_compared_as_they_are() -> None:
 
 
 def test_silent_reference_leaves_the_correlation_undefined() -> None:
-    comparison = compare_samples(
-        "a.flac",
-        mx.array(SAMPLES),
-        mx.zeros((12,)),
-        sample_rate=SAMPLE_RATE,
-        max_shift=1,
-        stretch=8,
-    )
+    comparison = compared(mx.array(SAMPLES), mx.zeros((12,)), max_shift=1, stretch=8)
 
     assert comparison.offset is None
     assert comparison.error == RelativeError(euclidean=None, maximum=None)
@@ -1462,6 +1650,33 @@ def test_version_without_samples_leaves_nothing_to_compare() -> None:
         port_peak=4.0,
         correlation_shortfall=None,
     )
+
+
+# The largest error of the samples of a file.
+
+
+def test_worst_file_error_is_the_largest_euclidean_error_with_the_file_that_has_it() -> None:
+    assert worst_file_error(SAMPLE_COMPARISONS) == (3e-03, "the second one.mp3")
+
+
+def test_file_compared_in_nothing_leaves_the_worst_file_error_undefined() -> None:
+    files = [SAMPLE_COMPARISONS[0], replace(SAMPLE_COMPARISONS[1], compared=0, error=None)]
+
+    assert worst_file_error(files) == (None, "the second one.mp3 has none")
+
+
+def test_file_with_an_undefined_error_leaves_the_worst_file_error_undefined() -> None:
+    undefined = RelativeError(euclidean=None, maximum=None)
+    files = [replace(SAMPLE_COMPARISONS[0], error=undefined), SAMPLE_COMPARISONS[1]]
+
+    assert worst_file_error(files) == (None, "first.flac has none")
+
+
+def test_file_whose_error_is_not_a_number_leaves_the_worst_file_error_undefined() -> None:
+    not_a_number = RelativeError(euclidean=math.nan, maximum=math.nan)
+    files = [SAMPLE_COMPARISONS[0], replace(SAMPLE_COMPARISONS[1], error=not_a_number)]
+
+    assert worst_file_error(files) == (None, "the second one.mp3 has none")
 
 
 # The errors of the files of a group.
@@ -1508,6 +1723,41 @@ def test_file_without_an_error_takes_no_part_in_the_errors_of_its_group() -> Non
     assert group.worst_file == "a.mp3"
 
 
+@pytest.mark.parametrize("place", [0, 1, 2])
+def test_typical_error_of_a_group_is_not_a_number_wherever_such_an_error_stands(
+    place: int,
+) -> None:
+    # Taken as they come, the middle one of the errors is one of the others or the one that
+    # is not a number, going by where that one stands among them.
+    errors = [1e-02, 3e-02, 2e-02]
+    errors[place] = math.nan
+
+    group = group_errors("codec mp3", dict(zip(["a.mp3", "b.mp3", "c.mp3"], errors, strict=True)))
+
+    assert group.typical is not None
+    assert math.isnan(group.typical)
+
+
+@pytest.mark.parametrize("place", [0, 1, 2])
+def test_worst_error_of_a_group_is_one_that_is_not_a_number_wherever_it_stands(
+    place: int,
+) -> None:
+    errors = [1e-02, 3e-02, 2e-02]
+    errors[place] = math.nan
+
+    group = group_errors("codec mp3", dict(zip(["a.mp3", "b.mp3", "c.mp3"], errors, strict=True)))
+
+    assert group.worst is not None
+    assert math.isnan(group.worst)
+    assert group.worst_file == f"{'abc'[place]}.mp3"
+
+
+def test_first_file_given_is_the_worst_among_those_whose_error_is_not_a_number() -> None:
+    group = group_errors("codec mp3", {"a.mp3": 1e-02, "b.mp3": math.nan, "c.mp3": math.nan})
+
+    assert group.worst_file == "b.mp3"
+
+
 def test_group_whose_files_have_no_error_has_none_itself() -> None:
     group = group_errors("codec mp3", {"a.mp3": None})
 
@@ -1542,6 +1792,7 @@ def test_header_gives_what_the_report_was_made_with_one_line_each() -> None:
         "NumPy                 2.4.0\n"
         "MLX                   0.32.5\n"
         "mlx-music-similarity  0.1.0\n"
+        "package commit        0123abcd, as committed\n"
         "method                discogs-effnet, version 1\n"
         "ffmpeg                8.0\n"
         f"MLX weights           weights.safetensors, SHA-256 {'ab' * 32}\n"
@@ -1550,17 +1801,30 @@ def test_header_gives_what_the_report_was_made_with_one_line_each() -> None:
 
 
 def test_header_says_so_when_no_ffmpeg_was_found() -> None:
-    header = Header(
-        made_at=HEADER.made_at,
-        python=HEADER.python,
-        versions=HEADER.versions,
-        method_name=HEADER.method_name,
-        method_version=HEADER.method_version,
-        ffmpeg=None,
-        files=HEADER.files,
-    )
+    header = replace(HEADER, ffmpeg=None)
 
     assert "ffmpeg                none found on the path\n" in format_header(header)
+
+
+# The commit the package was imported from.
+
+
+def test_commit_with_nothing_changed_is_given_as_committed() -> None:
+    assert describe_commit("0123abcd\n", "") == "0123abcd, as committed"
+
+
+def test_commit_with_changes_not_committed_says_so() -> None:
+    status = " M src/mlx_music_similarity/nn/_melspec.py\n?? notes.txt\n"
+
+    assert describe_commit("0123abcd\n", status) == "0123abcd, with changes not committed"
+
+
+def test_commit_that_git_could_not_give_is_unknown() -> None:
+    assert describe_commit(None, "") == "unknown"
+
+
+def test_commit_whose_changes_git_could_not_tell_is_unknown() -> None:
+    assert describe_commit("0123abcd\n", None) == "unknown"
 
 
 # The table of inputs.

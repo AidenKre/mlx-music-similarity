@@ -1,10 +1,11 @@
 """The parts of the script that verifies the Discogs-EffNet port which need no reference.
 
 The script compares the port with other programs, which are not installed where the tests
-run. What it measures a difference with, and how it lays out its report, need none of them:
-the error between two arrays is worked out here for arrays small enough to check by hand,
-and every piece of the report is made from values the test states, with no clock, no
-installed library and no file.
+run. What it measures a difference with, how it pairs the arrays of two files, and how it
+lays out its report, need none of them: the error between two arrays is worked out here for
+arrays small enough to check by hand, arrays are paired that the test writes out, and every
+piece of the report is made from values the test states, with no clock, no installed library
+and no file.
 """
 
 import re
@@ -18,11 +19,14 @@ from tools.discogs_effnet._report import (
     Header,
     InputFile,
     ModelFile,
+    Tie,
+    closest_array,
     format_header,
     format_inputs,
     format_number,
     format_report,
     format_summary,
+    match_arrays,
     relative_error,
 )
 
@@ -170,6 +174,180 @@ def test_arrays_of_different_shapes_are_refused() -> None:
 def test_arrays_with_no_values_are_refused() -> None:
     with pytest.raises(ValueError, match="no values"):
         relative_error(mx.zeros((0, 4)), mx.zeros((0, 4)))
+
+
+# Pairing the arrays of two files by what they hold.
+
+
+def test_arrays_that_hold_the_same_are_paired_whatever_their_names() -> None:
+    matching = match_arrays(
+        {"a": mx.array([1.0, 2.0]), "b": mx.array([3.0])},
+        {"x": mx.array([3.0]), "y": mx.array([1.0, 2.0])},
+    )
+
+    assert matching.pairs == {"a": "y", "b": "x"}
+    assert matching.unmatched_originals == []
+    assert matching.unmatched_copies == []
+
+
+def test_original_with_no_equal_among_the_copies_is_left_unmatched() -> None:
+    matching = match_arrays(
+        {"a": mx.array([1.0, 2.0]), "b": mx.array([3.0])}, {"x": mx.array([1.0, 2.0])}
+    )
+
+    assert matching.pairs == {"a": "x"}
+    assert matching.unmatched_originals == ["b"]
+
+
+def test_copy_with_no_equal_among_the_originals_is_left_unmatched() -> None:
+    matching = match_arrays(
+        {"a": mx.array([1.0, 2.0])}, {"x": mx.array([3.0]), "y": mx.array([1.0, 2.0])}
+    )
+
+    assert matching.pairs == {"a": "y"}
+    assert matching.unmatched_copies == ["x"]
+
+
+def test_arrays_one_step_of_float32_apart_are_not_equal() -> None:
+    # The float32 that comes next after 1 is 1 + 2**-23.
+    matching = match_arrays({"a": mx.array([1.0])}, {"x": mx.array([1.0 + 2.0**-23])})
+
+    assert matching.pairs == {}
+    assert matching.unmatched_originals == ["a"]
+    assert matching.unmatched_copies == ["x"]
+
+
+def test_arrays_of_the_same_values_in_different_shapes_are_not_equal() -> None:
+    matching = match_arrays({"a": mx.zeros((2, 3))}, {"x": mx.zeros((3, 2))})
+
+    assert matching.pairs == {}
+
+
+def test_arrays_of_the_same_bytes_in_different_element_types_are_not_equal() -> None:
+    # A zero is the same four bytes as a 32-bit whole number and as a float32.
+    matching = match_arrays(
+        {"a": mx.zeros((2,), dtype=mx.int32)}, {"x": mx.zeros((2,), dtype=mx.float32)}
+    )
+
+    assert matching.pairs == {}
+
+
+def test_zero_and_minus_zero_are_not_equal() -> None:
+    # They compare as equal numbers, and are different bits.
+    matching = match_arrays({"a": mx.array([0.0])}, {"x": mx.array([-0.0])})
+
+    assert matching.pairs == {}
+
+
+def test_value_that_is_not_a_number_is_equal_to_a_copy_of_itself() -> None:
+    # As numbers the two compare as unequal, and they are the same bits.
+    matching = match_arrays({"a": mx.array([float("nan")])}, {"x": mx.array([float("nan")])})
+
+    assert matching.pairs == {"a": "x"}
+
+
+def test_array_reordered_and_not_yet_evaluated_is_compared_in_its_new_order() -> None:
+    # Turned over its diagonal, the original holds 1, 3, 2, 4 in that order.
+    original = mx.array([[1.0, 2.0], [3.0, 4.0]]).T
+
+    matching = match_arrays(
+        {"a": original},
+        {
+            "as stored": mx.array([[1.0, 2.0], [3.0, 4.0]]),
+            "turned": mx.array([[1.0, 3.0], [2.0, 4.0]]),
+        },
+    )
+
+    assert matching.pairs == {"a": "turned"}
+
+
+def test_equal_arrays_on_both_sides_are_paired_one_to_one_in_the_order_given() -> None:
+    matching = match_arrays(
+        {"b": mx.zeros((2,)), "a": mx.zeros((2,))}, {"y": mx.zeros((2,)), "x": mx.zeros((2,))}
+    )
+
+    assert matching.pairs == {"b": "y", "a": "x"}
+
+
+def test_equal_arrays_that_could_be_paired_another_way_are_reported_as_a_tie() -> None:
+    matching = match_arrays(
+        {"b": mx.zeros((2,)), "a": mx.zeros((2,)), "c": mx.array([1.0])},
+        {"y": mx.zeros((2,)), "z": mx.array([1.0]), "x": mx.zeros((2,))},
+    )
+
+    assert matching.ties == [Tie(originals=["b", "a"], copies=["y", "x"])]
+
+
+def test_equal_arrays_beyond_those_of_the_other_side_are_left_unmatched() -> None:
+    matching = match_arrays(
+        {"a": mx.zeros((2,)), "b": mx.zeros((2,)), "c": mx.zeros((2,))}, {"x": mx.zeros((2,))}
+    )
+
+    assert matching.pairs == {"a": "x"}
+    assert matching.unmatched_originals == ["b", "c"]
+    assert matching.ties == [Tie(originals=["a", "b", "c"], copies=["x"])]
+
+
+def test_equal_arrays_with_no_equal_on_the_other_side_are_not_a_tie() -> None:
+    matching = match_arrays(
+        {"a": mx.zeros((2,)), "b": mx.zeros((2,))}, {"x": mx.ones((2,)), "y": mx.ones((2,))}
+    )
+
+    assert matching.ties == []
+    assert matching.unmatched_originals == ["a", "b"]
+    assert matching.unmatched_copies == ["x", "y"]
+
+
+def test_unmatched_arrays_are_named_in_the_order_given() -> None:
+    matching = match_arrays(
+        {"c": mx.array([3.0]), "a": mx.array([1.0]), "b": mx.array([2.0])},
+        {"z": mx.array([6.0]), "x": mx.array([4.0]), "y": mx.array([5.0])},
+    )
+
+    assert matching.unmatched_originals == ["c", "a", "b"]
+    assert matching.unmatched_copies == ["z", "x", "y"]
+
+
+# The array that comes closest to one that has no equal.
+
+
+def test_closest_array_is_the_candidate_that_differs_least_at_its_worst_place() -> None:
+    # The first differs by 2 in one place, and the second by half in every place.
+    closest = closest_array(
+        mx.array([1.0, 2.0]), {"far": mx.array([1.0, 4.0]), "near": mx.array([1.5, 2.5])}
+    )
+
+    assert closest is not None
+    assert closest.name == "near"
+
+
+def test_closest_array_comes_with_its_largest_difference_without_its_sign() -> None:
+    closest = closest_array(mx.array([1.0, 2.0, 3.0]), {"only": mx.array([1.5, 0.0, 3.25])})
+
+    assert closest is not None
+    assert closest.largest_difference == pytest.approx(2.0, abs=TOLERANCE)
+
+
+def test_candidate_of_another_shape_is_passed_over_however_close_its_values() -> None:
+    closest = closest_array(
+        mx.array([[1.0, 2.0]]), {"flat": mx.array([1.0, 2.0]), "shaped": mx.array([[5.0, 6.0]])}
+    )
+
+    assert closest is not None
+    assert closest.name == "shaped"
+
+
+def test_there_is_no_closest_array_when_no_candidate_has_the_shape() -> None:
+    assert closest_array(mx.array([1.0, 2.0]), {"longer": mx.array([1.0, 2.0, 3.0])}) is None
+
+
+def test_first_candidate_given_is_the_closest_among_those_equally_close() -> None:
+    closest = closest_array(
+        mx.array([1.0, 2.0]), {"above": mx.array([1.0, 2.5]), "below": mx.array([1.0, 1.5])}
+    )
+
+    assert closest is not None
+    assert closest.name == "above"
 
 
 # Numbers as the report prints them.

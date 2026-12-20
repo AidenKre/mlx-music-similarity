@@ -1,8 +1,8 @@
 """What the verification script measures a difference with, and how it lays out its report.
 
 Nothing here needs the programs the port is compared with. The script gathers the values,
-and these functions turn them into numbers and text, so they can be tested where only MLX is
-installed. Every piece of text they give ends with a newline.
+and these functions turn them into numbers, pairs of arrays and text, so they can be tested
+where only MLX is installed. Every piece of text they give ends with a newline.
 """
 
 from collections.abc import Mapping, Sequence
@@ -121,6 +121,56 @@ class Check:
     detail: str
 
 
+@dataclass(frozen=True)
+class Tie:
+    """Arrays that are equal and could have been paired in more than one way.
+
+    There is at least one of them on each side and more than one on a side, so which is
+    paired with which, or which is left without a pair, is settled by their order alone.
+
+    Attributes:
+        originals: The names of the equal arrays among the originals, in the order given.
+        copies: The names of the arrays equal to them among the copies, in the order given.
+    """
+
+    originals: Sequence[str]
+    copies: Sequence[str]
+
+
+@dataclass(frozen=True)
+class Matching:
+    """Which arrays of one collection were found again in another, going by what they hold.
+
+    Attributes:
+        pairs: For each original that was paired, by its name, the name of its copy. No
+            copy is paired with two originals.
+        unmatched_originals: The names of the originals left without a pair, in the order
+            given.
+        unmatched_copies: The names of the copies left without a pair, in the order given.
+        ties: The places where the pairs could have been made in another way, in the order
+            in which the originals come to them.
+    """
+
+    pairs: Mapping[str, str]
+    unmatched_originals: Sequence[str]
+    unmatched_copies: Sequence[str]
+    ties: Sequence[Tie]
+
+
+@dataclass(frozen=True)
+class Closest:
+    """The array, among some candidates, that comes closest to a given one.
+
+    Attributes:
+        name: The name of the candidate.
+        largest_difference: The largest difference between the two at any one place,
+            without its sign.
+    """
+
+    name: str
+    largest_difference: float
+
+
 def relative_error(values: mx.array, reference: mx.array) -> RelativeError:
     """Measure how far `values` is from `reference`, over all their values at once.
 
@@ -155,6 +205,67 @@ def relative_error(values: mx.array, reference: mx.array) -> RelativeError:
     # the squares of very small or very large values stay within float32.
     sizes = _size(difference / largest_difference) / _size(reference / largest_reference)
     return RelativeError(euclidean=maximum * to_float(sizes), maximum=maximum)
+
+
+def match_arrays(originals: Mapping[str, mx.array], copies: Mapping[str, mx.array]) -> Matching:
+    """Pair each original with a copy that is equal to it, each copy with one original at most.
+
+    Two arrays are equal when they have the same shape and the same element type, and every
+    value of one is, bit for bit, the value at its place in the other. So nothing is
+    rounded: values one step apart are unequal, as are 0 and -0, and a value that is not a
+    number is equal to a copy of itself. The names take no part.
+
+    Where several arrays are equal, the first of the originals is paired with the first of
+    the copies, the second with the second, and so on in the order given, until one side
+    has no more. This evaluates the arrays.
+
+    Args:
+        originals: The arrays to find again, by their names.
+        copies: The arrays to find them among, by their names.
+    """
+    alike_originals = _alike(originals)
+    alike_copies = _alike(copies)
+    pairs: dict[str, str] = {}
+    ties = []
+    for contents, names in alike_originals.items():
+        equals = alike_copies.get(contents, [])
+        # Whichever side has more of them keeps its last ones without a pair.
+        pairs.update(zip(names, equals, strict=False))
+        if equals and len(names) + len(equals) > 2:
+            ties.append(Tie(originals=names, copies=equals))
+    paired_copies = set(pairs.values())
+    return Matching(
+        pairs=pairs,
+        unmatched_originals=[name for name in originals if name not in pairs],
+        unmatched_copies=[name for name in copies if name not in paired_copies],
+        ties=ties,
+    )
+
+
+def closest_array(array: mx.array, candidates: Mapping[str, mx.array]) -> Closest | None:
+    """Find the candidate of the shape of `array` whose largest difference from it is smallest.
+
+    This tells an array that was changed a little from one that is another array
+    altogether. Among candidates that are equally close, the first one given is the result.
+    This evaluates the arrays.
+
+    Args:
+        array: A floating-point array with at least one value.
+        candidates: Floating-point arrays by their names. Those of another shape are passed
+            over.
+
+    Returns:
+        The closest candidate, or `None` when no candidate has the shape of `array`.
+    """
+    differences = {
+        name: to_float(mx.max(mx.abs(candidate - array)))
+        for name, candidate in candidates.items()
+        if candidate.shape == array.shape
+    }
+    if not differences:
+        return None
+    name = min(differences, key=differences.__getitem__)
+    return Closest(name=name, largest_difference=differences[name])
 
 
 def format_number(number: float | int | None) -> str:
@@ -228,6 +339,19 @@ def format_report(header: Header, inputs: Sequence[InputFile], checks: Sequence[
         *(_section(check.name, "-", check.detail) for check in checks),
     ]
     return "\n".join(sections)
+
+
+def _alike(arrays: Mapping[str, mx.array]) -> dict[tuple[object, ...], list[str]]:
+    """Gather the names of the arrays that are equal to each other, keeping their order.
+
+    The names are under what makes arrays equal: a shape, an element type and the bytes of
+    the values, read in the order of the places of the array.
+    """
+    alike: dict[tuple[object, ...], list[str]] = {}
+    for name, array in arrays.items():
+        contents = (array.shape, array.dtype, bytes(memoryview(array)))
+        alike.setdefault(contents, []).append(name)
+    return alike
 
 
 def _size(array: mx.array) -> mx.array:

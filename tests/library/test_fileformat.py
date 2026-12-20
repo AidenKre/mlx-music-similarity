@@ -74,17 +74,18 @@ def written(
 ) -> tuple[dict[str, mx.array], dict[str, str]]:
     """Write a library file into `folder` and return its arrays and its header entries."""
     target = folder / "library"
-    write_library(target, tracks, vectors)
+    write_library(target, tracks, vectors, method=None)
     return load_safetensors(target)
 
 
 def read_back(
     folder: Path, tracks: Iterable[Track], vectors: mx.array
 ) -> tuple[TrackTable, mx.array]:
-    """Write a library file into `folder` and return what is read from it."""
+    """Write a library file into `folder` and return the tracks and vectors read from it."""
     target = folder / "library"
-    write_library(target, tracks, vectors)
-    return read_library(target)
+    write_library(target, tracks, vectors, method=None)
+    table, read, _ = read_library(target)
+    return table, read
 
 
 def saved(folder: Path, arrays: dict[str, mx.array], metadata: dict[str, str]) -> Path:
@@ -198,7 +199,7 @@ def test_unpacking_refuses_bytes_when_there_are_no_ends() -> None:
 def test_file_appears_at_exactly_the_given_path(tmp_path: Path, name: str) -> None:
     target = tmp_path / name
 
-    write_library(target, some_tracks(), some_vectors())
+    write_library(target, some_tracks(), some_vectors(), method=None)
 
     assert list(tmp_path.iterdir()) == [target]
 
@@ -207,7 +208,7 @@ def test_existing_file_is_replaced(tmp_path: Path) -> None:
     target = tmp_path / "library"
     target.write_bytes(b"what was here before")
 
-    write_library(target, some_tracks(), some_vectors())
+    write_library(target, some_tracks(), some_vectors(), method=None)
 
     arrays, _ = load_safetensors(target)
     assert set(arrays) == ARRAY_NAMES
@@ -227,7 +228,7 @@ def test_arrays_are_first_written_to_a_safetensors_name_in_the_folder_of_the_tar
 
     monkeypatch.setattr(mx, "save_safetensors", recording_save)
 
-    write_library(target, some_tracks(), some_vectors())
+    write_library(target, some_tracks(), some_vectors(), method=None)
 
     [temporary] = written_to
     assert temporary != target
@@ -253,7 +254,7 @@ def test_file_is_flushed_to_disk_before_it_takes_the_name_of_the_target(
     monkeypatch.setattr(os, "fsync", recording_fsync)
     monkeypatch.setattr(os, "replace", recording_replace)
 
-    write_library(target, some_tracks(), some_vectors())
+    write_library(target, some_tracks(), some_vectors(), method=None)
 
     # A rename keeps the file's number, so all three are the same file.
     file_number = target.stat().st_ino
@@ -266,7 +267,7 @@ def test_failed_write_leaves_the_previous_file_as_it_was(tmp_path: Path) -> None
     target.write_bytes(b"what was here before")
 
     with pytest.raises(OSError, match="the write was cut short"):
-        write_library(target, some_tracks(), some_vectors())
+        write_library(target, some_tracks(), some_vectors(), method=None)
 
     assert target.read_bytes() == b"what was here before"
 
@@ -277,7 +278,7 @@ def test_failed_write_leaves_no_temporary_file(tmp_path: Path) -> None:
     target.write_bytes(b"what was here before")
 
     with pytest.raises(OSError, match="the write was cut short"):
-        write_library(target, some_tracks(), some_vectors())
+        write_library(target, some_tracks(), some_vectors(), method=None)
 
     assert list(tmp_path.iterdir()) == [target]
 
@@ -295,7 +296,7 @@ def test_write_stopped_by_ctrl_c_leaves_the_previous_file_and_no_temporary_file(
     monkeypatch.setattr(mx, "save_safetensors", interrupt)
 
     with pytest.raises(KeyboardInterrupt):
-        write_library(target, some_tracks(), some_vectors())
+        write_library(target, some_tracks(), some_vectors(), method=None)
 
     assert list(tmp_path.iterdir()) == [target]
     assert target.read_bytes() == b"what was here before"
@@ -307,7 +308,7 @@ def test_failed_rename_leaves_no_temporary_file(tmp_path: Path) -> None:
     target.mkdir()
 
     with pytest.raises(OSError):
-        write_library(target, some_tracks(), some_vectors())
+        write_library(target, some_tracks(), some_vectors(), method=None)
 
     assert list(tmp_path.iterdir()) == [target]
     assert list(target.iterdir()) == []
@@ -549,7 +550,7 @@ def test_file_with_an_array_this_version_does_not_know_is_read(tmp_path: Path) -
     arrays, metadata = written(tmp_path, some_tracks(), some_vectors())
     arrays["added_later"] = mx.zeros((5,))
 
-    table, _ = read_library(saved(tmp_path, arrays, metadata))
+    table, _, _ = read_library(saved(tmp_path, arrays, metadata))
 
     assert [track.key for track in table] == ["ä-side", 44, "44"]
 
@@ -558,7 +559,7 @@ def test_file_with_a_header_entry_this_version_does_not_know_is_read(tmp_path: P
     arrays, metadata = written(tmp_path, some_tracks(), some_vectors())
     metadata["added_later"] = "something"
 
-    table, _ = read_library(saved(tmp_path, arrays, metadata))
+    table, _, _ = read_library(saved(tmp_path, arrays, metadata))
 
     assert [track.key for track in table] == ["ä-side", 44, "44"]
 
@@ -576,7 +577,7 @@ def test_folder_is_not_a_format_error(tmp_path: Path) -> None:
 @pytest.mark.skipif(os.geteuid() == 0, reason="the superuser can open a file of any mode")
 def test_file_that_cannot_be_opened_is_not_a_format_error(tmp_path: Path) -> None:
     target = tmp_path / "library"
-    write_library(target, some_tracks(), some_vectors())
+    write_library(target, some_tracks(), some_vectors(), method=None)
     target.chmod(0)
 
     with pytest.raises(PermissionError):
@@ -601,7 +602,7 @@ def test_empty_file_is_refused(tmp_path: Path) -> None:
 
 def test_library_file_cut_short_is_refused(tmp_path: Path) -> None:
     target = tmp_path / "library"
-    write_library(target, some_tracks(), some_vectors())
+    write_library(target, some_tracks(), some_vectors(), method=None)
     whole = target.read_bytes()
     target.write_bytes(whole[: len(whole) - 10])
 
@@ -694,7 +695,7 @@ def test_file_with_fewer_paths_than_keys_is_refused(tmp_path: Path) -> None:
 
 def test_file_with_more_vector_rows_than_analysed_tracks_is_refused(tmp_path: Path) -> None:
     target = tmp_path / "library"
-    write_library(target, some_tracks(), mx.zeros((3, 3)))
+    write_library(target, some_tracks(), mx.zeros((3, 3)), method=None)
 
     with pytest.raises(LibraryFormatError, match="does not hold a library"):
         read_library(target)
@@ -702,7 +703,7 @@ def test_file_with_more_vector_rows_than_analysed_tracks_is_refused(tmp_path: Pa
 
 def test_file_with_fewer_vector_rows_than_analysed_tracks_is_refused(tmp_path: Path) -> None:
     target = tmp_path / "library"
-    write_library(target, some_tracks(), mx.zeros((1, 3)))
+    write_library(target, some_tracks(), mx.zeros((1, 3)), method=None)
 
     with pytest.raises(LibraryFormatError, match="does not hold a library"):
         read_library(target)
@@ -711,7 +712,7 @@ def test_file_with_fewer_vector_rows_than_analysed_tracks_is_refused(tmp_path: P
 def test_file_with_a_key_twice_is_refused(tmp_path: Path) -> None:
     target = tmp_path / "library"
     tracks = [Track(44, Path("/music/a.flac"), 0), Track(44, Path("/music/b.flac"), 1)]
-    write_library(target, tracks, no_vectors())
+    write_library(target, tracks, no_vectors(), method=None)
 
     with pytest.raises(LibraryFormatError) as raised:
         read_library(target)
@@ -722,7 +723,7 @@ def test_file_with_a_key_twice_is_refused(tmp_path: Path) -> None:
 def test_file_with_a_path_twice_is_refused(tmp_path: Path) -> None:
     target = tmp_path / "library"
     tracks = [Track("a", Path("/music/a.flac"), 0), Track("b", Path("/music/a.flac"), 1)]
-    write_library(target, tracks, no_vectors())
+    write_library(target, tracks, no_vectors(), method=None)
 
     with pytest.raises(LibraryFormatError) as raised:
         read_library(target)

@@ -5,9 +5,11 @@ and these functions turn them into numbers, pairs of arrays and text, so they ca
 where only MLX is installed. Every piece of text they give ends with a newline.
 """
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from statistics import median
 
 import mlx.core as mx
 
@@ -39,8 +41,56 @@ _BAND_HEADINGS = (
     ("", "Euclidean", "maximum", "reference", "port"),
 )
 
-# What a table has where nothing was compared.
+# The two rows of headings of the table of the samples of the files, and of the table of the
+# groups of files.
+_SAMPLE_HEADINGS = (
+    (
+        "file",
+        "samples",
+        "",
+        "",
+        "offset",
+        "compared",
+        "relative error",
+        "",
+        "largest",
+        "",
+        "peak",
+        "",
+        "1 - correlation",
+    ),
+    (
+        "",
+        "reference",
+        "port",
+        "difference",
+        "",
+        "",
+        "Euclidean",
+        "maximum",
+        "difference",
+        "at",
+        "reference",
+        "port",
+        "",
+    ),
+)
+_GROUP_HEADINGS = (
+    ("group", "files", "relative error, Euclidean", "", ""),
+    ("", "", "typical", "worst", "file of the worst"),
+)
+
+# What a table has where nothing was compared, where no offset was found, and where a
+# version has no samples to have a peak.
 _NOT_COMPARED = "not compared"
+_NOT_FOUND = "not found"
+_NONE = "none"
+
+# How far below the best correlation the correlation at a shift may be for the shift to
+# count as fitting as well. Rounding in float32 moves a correlation by about a hundredth of
+# this. One sample away from the shift of a copy, the correlation of audio at 16 kHz is
+# lower by far more than this, unless next to nothing of it lies above some 40 Hz.
+_EQUAL_FIT = 1e-4
 
 
 @dataclass(frozen=True)
@@ -276,6 +326,69 @@ class BandComparison:
     port_mean: float
 
 
+@dataclass(frozen=True)
+class SampleComparison:
+    """How the port's samples of one audio file compare with the reference's.
+
+    The port's samples are first moved by the offset, and the two are then compared over
+    the samples both have. Without an offset they are compared as they are, the first
+    sample of one with the first of the other.
+
+    Attributes:
+        name: The name of the file, without its folder.
+        reference_samples: How many samples the reference has.
+        port_samples: How many the port has.
+        offset: By how many samples the port has the audio later than the reference, which
+            is below zero when it has it earlier, or `None` when no offset could be found.
+        compared: How many samples were compared.
+        error: The error of the port over the samples compared, or `None` when there is no
+            such sample.
+        largest_difference: The largest difference between the two at any one of those
+            samples, without its sign, or `None` in the same case.
+        largest_difference_at: Where the first sample with that difference is in the
+            reference, in seconds from its first sample, or `None` in the same case.
+        reference_peak: The largest value of the reference, without its sign, over all its
+            samples and not only those compared, or `None` when it has no samples.
+        port_peak: The same of the port.
+        correlation_shortfall: 1 less the correlation between the samples compared, each
+            taken about its own mean. It is 0 for versions that differ by nothing but a
+            factor, which the error does show. `None` when no sample was compared, and
+            when there is no correlation to speak of, as with a version that is all zeros.
+    """
+
+    name: str
+    reference_samples: int
+    port_samples: int
+    offset: int | None
+    compared: int
+    error: RelativeError | None
+    largest_difference: float | None
+    largest_difference_at: float | None
+    reference_peak: float | None
+    port_peak: float | None
+    correlation_shortfall: float | None
+
+
+@dataclass(frozen=True)
+class ErrorGroup:
+    """The errors of the files that have something in common, summed up.
+
+    Attributes:
+        name: What the files have in common, such as "codec mp3".
+        files: How many files are in the group, with or without an error.
+        typical: The median of the errors of the files that have one: the middle one, or
+            halfway between the middle two. `None` when no file has an error.
+        worst: The largest of those errors, or `None` in the same case.
+        worst_file: The name of the file with the largest error, or `None` in the same case.
+    """
+
+    name: str
+    files: int
+    typical: float | None
+    worst: float | None
+    worst_file: str | None
+
+
 def relative_error(values: mx.array, reference: mx.array) -> RelativeError:
     """Measure how far `values` is from `reference`, over all their values at once.
 
@@ -436,6 +549,201 @@ def cosine_distances(values: mx.array, reference: mx.array) -> mx.array:
     _refuse_different_shapes(values, reference)
     apart = _unit_rows(values) - _unit_rows(reference)
     return mx.sum(mx.square(apart), axis=1) / 2
+
+
+def detect_offset(
+    values: mx.array, reference: mx.array, *, max_shift: int, stretch: int
+) -> int | None:
+    """Find by how many samples `values` has a signal later than `reference` has it.
+
+    The two are taken to be copies of one signal, give or take a gain and a little noise,
+    of which one may start a few samples into the other. The result is the whole number
+    `offset` for which sample `n + offset` of `values` fits sample `n` of `reference` best.
+    So it is above zero when `values` has the signal later, below zero when it has it
+    earlier, and zero for signals that are in step.
+
+    To stay cheap however long the signals are, only a stretch of `reference` takes part:
+    `stretch` samples about the middle, or as many as leave `max_shift` samples of the
+    shorter signal free on either side. The middle is that of the shorter signal, counted
+    from the first sample of each. The stretch is laid against `values` at every shift from
+    `-max_shift` to `max_shift`, and each shift is marked by the correlation between the
+    stretch and the samples under it: the sum of their products over the sizes of the two.
+    A gain therefore changes nothing. All the shifts are worked out in one pass, with a
+    Fourier transform.
+
+    The result is the shift with the best mark. Where several shifts come within 0.0001 of
+    the best, they are taken to fit as well as each other, and the result is the one
+    nearest zero, the positive one of two that are as near. This is what a signal that
+    repeats gives: a steady tone fits a copy of itself at every whole number of its
+    periods.
+
+    A shift of a part of a sample, such as two resamplers may put between their outputs, is
+    not found, since the result is a whole number: it is left in the signals, and shows as
+    a difference between them. Nor is a shift beyond `max_shift`. A result of `max_shift`
+    itself, either way, may stand for a larger one.
+
+    This evaluates the arrays.
+
+    Args:
+        values: A one-dimensional floating-point array.
+        reference: The one-dimensional floating-point array it is a copy of. It may have
+            another length.
+        max_shift: The largest shift to look for, in samples, either way.
+        stretch: How many samples of `reference` to lay against `values`, at most. There
+            have to be at least as many as there are shifts to try.
+
+    Returns:
+        The offset, or `None` when there is none to find: when the shorter signal has not
+        the samples for a stretch as long as there are shifts to try, with `max_shift`
+        samples on either side, or when the stretch, or all that it is laid against, is
+        silent, which is to say all zeros.
+
+    Raises:
+        ValueError: If one of the arrays is not one-dimensional, if `max_shift` is below
+            zero, or if `stretch` is less than the number of shifts, which is twice
+            `max_shift` and one.
+    """
+    if values.ndim != 1 or reference.ndim != 1:
+        raise ValueError(
+            f"an offset is found between one-dimensional signals only: the values have "
+            f"shape {values.shape} and the reference has shape {reference.shape}"
+        )
+    if max_shift < 0:
+        raise ValueError(f"the largest shift to look for cannot be below zero: {max_shift}")
+    shifts = 2 * max_shift + 1
+    if stretch < shifts:
+        raise ValueError(
+            f"a stretch of {stretch} samples is too short to tell {shifts} shifts apart: it "
+            f"has to hold at least as many samples as there are shifts"
+        )
+    shorter = min(values.size, reference.size)
+    length = min(stretch, shorter - 2 * max_shift)
+    if length < shifts:
+        return None
+    start = (shorter - length) // 2
+    laid = reference[start : start + length]
+    under = values[start - max_shift : start + length + max_shift]
+    laid_peak, under_peak = to_float(mx.max(mx.abs(laid))), to_float(mx.max(mx.abs(under)))
+    if laid_peak == 0.0 or under_peak == 0.0:
+        return None
+    # Each is brought to a largest value of 1 before anything is squared, which keeps the
+    # squares of very small and very large samples within float32.
+    laid, under = laid / laid_peak, under / under_peak
+    # The sum of the squares of the samples under the stretch, at each shift: the sum up to
+    # the last of them less the sum up to the first.
+    sums = mx.cumsum(mx.concatenate([mx.zeros((1,)), mx.square(under)]))
+    energies = sums[length:] - sums[:shifts]
+    # At a shift where there is only silence under the stretch, nothing can fit.
+    marks = mx.where(
+        energies > 0,
+        _slid_products(under, laid) / (mx.sqrt(mx.maximum(energies, 0)) * _size(laid)),
+        -math.inf,
+    )
+    by_shift = dict(zip(range(-max_shift, max_shift + 1), to_list(marks, float), strict=True))
+    best = max(by_shift.values())
+    fitting = [shift for shift, mark in by_shift.items() if mark >= best - _EQUAL_FIT]
+    return min(fitting, key=lambda shift: (abs(shift), shift < 0))
+
+
+def align_samples(values: mx.array, reference: mx.array, offset: int) -> tuple[mx.array, mx.array]:
+    """Cut two signals down to the samples both have, once `values` is moved by `offset`.
+
+    Sample `n + offset` of `values` is taken to be sample `n` of `reference`. So whichever
+    has the signal later loses its first samples, as many as the offset, and then the
+    longer of the two loses its last ones. Nothing is evaluated here.
+
+    Args:
+        values: A one-dimensional array.
+        reference: The one-dimensional array to compare it with.
+        offset: By how many samples `values` has the signal later than `reference`, which
+            is below zero when it has it earlier.
+
+    Returns:
+        The two, in the order given, each with as many samples as are left of the shorter.
+        They have no samples when the offset is past the end of the one it cuts.
+    """
+    ours, theirs = values[max(offset, 0) :], reference[max(-offset, 0) :]
+    count = min(ours.size, theirs.size)
+    return ours[:count], theirs[:count]
+
+
+def compare_samples(
+    name: str,
+    values: mx.array,
+    reference: mx.array,
+    *,
+    sample_rate: int,
+    max_shift: int,
+    stretch: int,
+) -> SampleComparison:
+    """Compare the port's samples of one audio file with the reference's.
+
+    The offset between the two is looked for with `detect_offset`, the port's samples are
+    moved by it, and the samples both then have are compared. When no offset is found, the
+    two are compared as they are. This evaluates the arrays.
+
+    Args:
+        name: The name of the file.
+        values: The samples of the port, as a one-dimensional floating-point array.
+        reference: The samples of the reference, in the same form. It may have another
+            length.
+        sample_rate: How many samples a second both hold, which turns the place of the
+            largest difference into a time.
+        max_shift: The largest offset to look for, in samples, either way.
+        stretch: How many samples the offset is read from, at most.
+
+    Raises:
+        ValueError: As `detect_offset` does.
+    """
+    offset = detect_offset(values, reference, max_shift=max_shift, stretch=stretch)
+    shift = 0 if offset is None else offset
+    ours, theirs = align_samples(values, reference, shift)
+    error = largest = at = shortfall = None
+    if ours.size:
+        error = relative_error(ours, theirs)
+        (place,) = worst_place(ours, theirs)
+        largest = to_float(mx.abs(ours[place] - theirs[place]))
+        # The place is counted in the samples compared, which start this far into the
+        # reference when the port has the audio earlier.
+        at = (place + max(-shift, 0)) / sample_rate
+        shortfall = _correlation_shortfall(ours, theirs)
+    return SampleComparison(
+        name=name,
+        reference_samples=reference.size,
+        port_samples=values.size,
+        offset=offset,
+        compared=ours.size,
+        error=error,
+        largest_difference=largest,
+        largest_difference_at=at,
+        reference_peak=_peak(reference),
+        port_peak=_peak(values),
+        correlation_shortfall=shortfall,
+    )
+
+
+def group_errors(name: str, errors: Mapping[str, float | None]) -> ErrorGroup:
+    """Sum up the errors of the files of a group: the typical one, and the worst.
+
+    The typical error is the median, which one file that is far from the others does not
+    move. Among files with the same largest error, the first one given is the worst.
+
+    Args:
+        name: What the files have in common.
+        errors: The error of each file of the group, by the name of the file. A file whose
+            error is `None` is counted, and takes no part otherwise.
+    """
+    known = {file: error for file, error in errors.items() if error is not None}
+    if not known:
+        return ErrorGroup(name=name, files=len(errors), typical=None, worst=None, worst_file=None)
+    worst_file = max(known, key=known.__getitem__)
+    return ErrorGroup(
+        name=name,
+        files=len(errors),
+        typical=median(known.values()),
+        worst=known[worst_file],
+        worst_file=worst_file,
+    )
 
 
 def match_arrays(originals: Mapping[str, mx.array], copies: Mapping[str, mx.array]) -> Matching:
@@ -621,6 +929,70 @@ def format_bands(bands: Sequence[BandComparison]) -> str:
     )
 
 
+def format_samples(files: Sequence[SampleComparison]) -> str:
+    """Lay out the samples of the files as a table, one row for each under two of headings.
+
+    A row gives how many samples each version has and how many more the port has, the
+    offset and how many samples were compared, and then, over those, the two errors, the
+    largest difference with its time in seconds, the peak of each version, and 1 less the
+    correlation. An offset that was not found is printed as "not found", what was not
+    worked out for want of a sample to compare as "not compared", and the peak of a
+    version without samples as "none".
+    """
+    return _table(
+        [
+            *_SAMPLE_HEADINGS,
+            *(
+                (
+                    file.name,
+                    str(file.reference_samples),
+                    str(file.port_samples),
+                    str(file.port_samples - file.reference_samples),
+                    _NOT_FOUND if file.offset is None else str(file.offset),
+                    str(file.compared),
+                    *_error_cells(file.error),
+                    _compared_cell(file, file.largest_difference),
+                    _NOT_COMPARED
+                    if file.largest_difference_at is None
+                    else f"{file.largest_difference_at:.3f} s",
+                    *(
+                        _NONE if peak is None else format_number(peak)
+                        for peak in (file.reference_peak, file.port_peak)
+                    ),
+                    _compared_cell(file, file.correlation_shortfall),
+                )
+                for file in files
+            ),
+        ]
+    )
+
+
+def format_groups(groups: Sequence[ErrorGroup]) -> str:
+    """Lay out the groups of files as a table, one row for each under two of headings.
+
+    A row gives the name of the group, how many files it has, their typical error and
+    their worst, and the file that has the worst. For a group without an error, each of
+    the last three is printed as "not compared".
+    """
+    return _table(
+        [
+            *_GROUP_HEADINGS,
+            *(
+                (
+                    group.name,
+                    str(group.files),
+                    *(
+                        _NOT_COMPARED if error is None else format_number(error)
+                        for error in (group.typical, group.worst)
+                    ),
+                    _NOT_COMPARED if group.worst_file is None else group.worst_file,
+                )
+                for group in groups
+            ),
+        ]
+    )
+
+
 def format_summary(checks: Sequence[Check]) -> str:
     """Give one line for each check: its name, what its key number measures, and the number.
 
@@ -672,6 +1044,41 @@ def _refuse_different_shapes(values: mx.array, reference: mx.array) -> None:
 def _unit_rows(rows: mx.array) -> mx.array:
     """Give each row of `rows` divided by its length, so that its length is 1."""
     return rows / mx.sqrt(mx.sum(mx.square(rows), axis=1, keepdims=True))
+
+
+def _slid_products(under: mx.array, laid: mx.array) -> mx.array:
+    """Give the sum of the products of `laid` and the samples of `under` it lies on, at each place.
+
+    Place k is the one where the first sample of `laid` lies on sample k of `under`, and
+    there is a place for every k at which `laid` has a sample of `under` beneath each of
+    its own. The sums are worked out together: they are the first values of the transform
+    back of the transform of `under` times the conjugate of that of `laid`. The transforms
+    are as long as `under` or longer, so that nothing of `laid` comes round to the start.
+    """
+    size = 1 << (under.size - 1).bit_length()
+    spectrum = mx.fft.rfft(under, n=size) * mx.conjugate(mx.fft.rfft(laid, n=size))
+    return mx.fft.irfft(spectrum, n=size)[: under.size - laid.size + 1]
+
+
+def _correlation_shortfall(values: mx.array, reference: mx.array) -> float | None:
+    """Give 1 less the correlation between two signals, or `None` when it is not a number.
+
+    The correlation is the cosine of the angle between the two once each has its mean
+    taken off, so the distance that keeps the digits of a small angle serves here too.
+    """
+    rows = (mx.expand_dims(signal - mx.mean(signal), 0) for signal in (values, reference))
+    shortfall = to_float(cosine_distances(*rows)[0])
+    return None if math.isnan(shortfall) else shortfall
+
+
+def _peak(samples: mx.array) -> float | None:
+    """Give the largest value of a signal, without its sign, or `None` when it has no samples."""
+    return to_float(mx.max(mx.abs(samples))) if samples.size else None
+
+
+def _compared_cell(file: SampleComparison, number: float | None) -> str:
+    """Give a number worked out over the samples compared of a file as its cell of a table."""
+    return format_number(number) if file.compared else _NOT_COMPARED
 
 
 def _error_cells(error: RelativeError | None) -> tuple[str, str]:

@@ -28,6 +28,20 @@ _PART_HEADINGS = (
     ("", "", "match", *("Euclidean", "maximum") * 2, *("mean", "spread") * 2),
 )
 
+# The two rows of headings of the table of the spectrograms of the files, and of the table
+# of the bands. A heading of the first row stands over the columns up to the next heading.
+_SPECTROGRAM_HEADINGS = (
+    ("file", "frames", "", "", "relative error", "", "largest"),
+    ("", "reference", "port", "compared", "Euclidean", "maximum", "difference"),
+)
+_BAND_HEADINGS = (
+    ("band", "relative error", "", "mean", ""),
+    ("", "Euclidean", "maximum", "reference", "port"),
+)
+
+# What a table has where nothing was compared.
+_NOT_COMPARED = "not compared"
+
 
 @dataclass(frozen=True)
 class RelativeError:
@@ -221,6 +235,47 @@ class PartComparison:
     port: Statistics
 
 
+@dataclass(frozen=True)
+class SpectrogramComparison:
+    """How the port's spectrogram of one audio file compares with the reference's.
+
+    The two may have different numbers of frames. They are compared over the frames both
+    have, counted from the first.
+
+    Attributes:
+        name: The name of the file, without its folder.
+        reference_frames: How many frames the reference's spectrogram has.
+        port_frames: How many frames the port's has.
+        error: The error of the port over the frames both have, or `None` when there is no
+            such frame.
+        largest_difference: The largest difference between the two at any one place of
+            those frames, without its sign, or `None` in the same case.
+    """
+
+    name: str
+    reference_frames: int
+    port_frames: int
+    error: RelativeError | None
+    largest_difference: float | None
+
+
+@dataclass(frozen=True)
+class BandComparison:
+    """How the port compares with the reference in one band of a spectrogram.
+
+    Attributes:
+        band: The place of the band among the bands, counted from 0.
+        error: The error of the port's values of the band, over every frame.
+        reference_mean: The mean of the reference's values of the band.
+        port_mean: The mean of the port's values of the band.
+    """
+
+    band: int
+    error: RelativeError
+    reference_mean: float
+    port_mean: float
+
+
 def relative_error(values: mx.array, reference: mx.array) -> RelativeError:
     """Measure how far `values` is from `reference`, over all their values at once.
 
@@ -298,6 +353,63 @@ def statistics(array: mx.array) -> Statistics:
         array: A floating-point array with at least one value.
     """
     return Statistics(mean=to_float(mx.mean(array)), spread=to_float(mx.std(array)))
+
+
+def shared_frames(values: mx.array, reference: mx.array) -> tuple[mx.array, mx.array]:
+    """Cut two spectrograms down to the frames both have, counted from the first.
+
+    Frame k of one is taken to be frame k of the other, so the one with more frames loses
+    its last ones. Nothing is evaluated here.
+
+    Args:
+        values: A spectrogram, as an array of shape (frames, bands).
+        reference: The spectrogram to compare it with, which has the same bands.
+
+    Returns:
+        The two, in the order given, each with as many frames as the shorter of them has.
+
+    Raises:
+        ValueError: If one of them is not two-dimensional, or if they have different
+            numbers of bands.
+    """
+    if values.ndim != 2 or reference.ndim != 2 or values.shape[1] != reference.shape[1]:
+        raise ValueError(
+            f"only frames of the same bands can be compared as spectrograms: the values "
+            f"have shape {values.shape} and the reference has shape {reference.shape}"
+        )
+    frames = min(values.shape[0], reference.shape[0])
+    return values[:frames], reference[:frames]
+
+
+def compare_bands(values: mx.array, reference: mx.array) -> list[BandComparison]:
+    """Compare two spectrograms one band at a time, each band over every frame.
+
+    A difference that only some bands have shows here as theirs, where an error over the
+    whole spectrogram would spread it over all of them. This evaluates the arrays.
+
+    Args:
+        values: The spectrogram to judge, as a floating-point array of shape (frames,
+            bands) with at least one frame.
+        reference: The spectrogram it should be equal to, of the same shape.
+
+    Returns:
+        A comparison for each band, in the order of the bands.
+
+    Raises:
+        ValueError: If the two arrays have different shapes, or if they have no frames.
+    """
+    _refuse_different_shapes(values, reference)
+    reference_means = to_list(mx.mean(reference, axis=0), float)
+    port_means = to_list(mx.mean(values, axis=0), float)
+    return [
+        BandComparison(
+            band=band,
+            error=relative_error(values[:, band], reference[:, band]),
+            reference_mean=reference_means[band],
+            port_mean=port_means[band],
+        )
+        for band in range(values.shape[1])
+    ]
 
 
 def cosine_distances(values: mx.array, reference: mx.array) -> mx.array:
@@ -461,6 +573,54 @@ def format_parts(parts: Sequence[PartComparison]) -> str:
     )
 
 
+def format_spectrograms(files: Sequence[SpectrogramComparison]) -> str:
+    """Lay out the spectrograms of the files as a table, one row for each under two of headings.
+
+    A row gives how many frames each version has and how many both have, which are the
+    ones compared, and then the two errors and the largest difference over those. For a
+    file with no frame to compare, each of the last three is printed as "not compared".
+    """
+    return _table(
+        [
+            *_SPECTROGRAM_HEADINGS,
+            *(
+                (
+                    file.name,
+                    str(file.reference_frames),
+                    str(file.port_frames),
+                    str(min(file.reference_frames, file.port_frames)),
+                    *_error_cells(file.error),
+                    _NOT_COMPARED
+                    if file.largest_difference is None
+                    else format_number(file.largest_difference),
+                )
+                for file in files
+            ),
+        ]
+    )
+
+
+def format_bands(bands: Sequence[BandComparison]) -> str:
+    """Lay out the bands of a spectrogram as a table, one row for each under two of headings.
+
+    A row gives the number of the band, its two errors, and the mean of the reference and
+    then of the port in it.
+    """
+    return _table(
+        [
+            *_BAND_HEADINGS,
+            *(
+                (
+                    str(band.band),
+                    *_error_cells(band.error),
+                    *map(format_number, (band.reference_mean, band.port_mean)),
+                )
+                for band in bands
+            ),
+        ]
+    )
+
+
 def format_summary(checks: Sequence[Check]) -> str:
     """Give one line for each check: its name, what its key number measures, and the number.
 
@@ -517,7 +677,7 @@ def _unit_rows(rows: mx.array) -> mx.array:
 def _error_cells(error: RelativeError | None) -> tuple[str, str]:
     """Give an error as its two cells of a table: the Euclidean one and the maximum."""
     if error is None:
-        return ("not compared", "not compared")
+        return (_NOT_COMPARED, _NOT_COMPARED)
     return (format_number(error.euclidean), format_number(error.maximum))
 
 

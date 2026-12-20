@@ -36,13 +36,18 @@ from _report import (
     ModelFile,
     PartComparison,
     RelativeError,
+    SpectrogramComparison,
     closest_array,
+    compare_bands,
     cosine_distances,
+    format_bands,
     format_number,
     format_parts,
     format_report,
+    format_spectrograms,
     match_arrays,
     relative_error,
+    shared_frames,
     statistics,
     worst_place,
 )
@@ -53,8 +58,17 @@ from mlx_music_similarity._mlx import flattened_parameters, load_safetensors, to
 from mlx_music_similarity.audio._ffmpeg import decode, find_ffmpeg
 from mlx_music_similarity.errors import AnalysisError, MissingDependencyError
 from mlx_music_similarity.methods import DiscogsEffnet
+from mlx_music_similarity.methods.discogs_effnet._method import (
+    _FILTERBANK,
+    _FRAME,
+    _HOP,
+    _PATCH_FRAMES,
+    _PATCH_STEP,
+)
 from mlx_music_similarity.methods.discogs_effnet._weights import load_network
 from mlx_music_similarity.nn._efficientnet import EfficientNetB0
+from mlx_music_similarity.nn._melspec import log_mel_spectrogram
+from mlx_music_similarity.nn._patches import cut_into_patches
 
 # The name of the saved copy of the report, in the output folder.
 _REPORT_NAME = "verification-report.txt"
@@ -135,6 +149,46 @@ _PARTS = (
     "of the port by itself.\n"
 )
 
+# The name of the check of the spectrogram, and what its key number measures.
+_SPECTROGRAM_CHECK = "spectrogram"
+_SPECTROGRAM_QUANTITY = "relative error over the frames both versions have, Euclidean"
+
+# The frames Essentia is asked to cut for this model: how many samples each holds, and how
+# many lie between the starts of two that follow each other. They are written out here and
+# not taken from the method, whose own numbers make the port's side, so that a wrong number
+# of the method cannot be on both sides at once.
+_REFERENCE_FRAME = 512
+_REFERENCE_HOP = 256
+
+# What the check of the spectrogram says first: what each side is, and how they are compared.
+_SPECTROGRAM = (
+    "Each audio file is decoded once, by the package, into what the method asks for, and\n"
+    "both versions are given those same samples. So no difference in decoding can show here.\n"
+    "\n"
+    "The port: the package's function for a log-mel spectrogram, given the filterbank, the\n"
+    "frame size and the hop that the method itself holds. This is the spectrogram of a whole\n"
+    "file, before the method cuts it into patches. The method does not hand it out. So for\n"
+    "each file the method takes, this spectrogram is cut into patches of the method's size\n"
+    "and step, and it is checked that they have the values of the patches the method makes.\n"
+    "\n"
+    "The reference: Essentia, called one frame at a time. Its frame cutter cuts the samples\n"
+    "into frames, and is called until it gives a frame with no samples. Its algorithm for\n"
+    "the input of MusiCNN-based models, which Essentia documents its predictor for\n"
+    "Discogs-EffNet as using, turns each frame into its log-compressed mel bands. Both are\n"
+    "listed below with every parameter as the algorithm itself gives it. Only the frame\n"
+    "size and the hop are set here, and the others are left as Essentia has them.\n"
+    "\n"
+    "Frames are paired by their place, counted from 0: frame k of the port with frame k of\n"
+    "the reference. Where one version has more frames than the other, its frames past the\n"
+    "last of the other have nothing to be compared with and are left out: they are the\n"
+    "frames from the number in the column 'compared' on. A difference is taken between the\n"
+    "two values at one place, without its sign. An error is relative and taken over all the\n"
+    "values compared at once. Euclidean: the size of the difference over the size of the\n"
+    "reference. Maximum: the largest difference at one place over the largest value of the\n"
+    "reference. The values are logarithms, so a difference of d between two of them means\n"
+    "that 1 + 10000 times the energy of the band differs by a factor of 10 to the power d.\n"
+)
+
 
 @dataclass(frozen=True)
 class _Batch:
@@ -171,6 +225,26 @@ class _Reference:
     providers: Sequence[str]
 
 
+@dataclass(frozen=True)
+class _Spectrograms:
+    """The two spectrograms of one audio file, made from the same samples.
+
+    Attributes:
+        name: The name of the file, without its folder.
+        port: The spectrogram of the port, as an array of shape (frames, bands).
+        reference: The spectrogram of the reference, in the same layout. It may have
+            another number of frames.
+        cut_by_method: Whether the patches the method makes of the samples have the values
+            of the port's spectrogram cut into patches, or `None` when the method turned
+            the file away and so made no patches.
+    """
+
+    name: str
+    port: mx.array
+    reference: mx.array
+    cut_by_method: bool | None
+
+
 def main(arguments: Sequence[str] | None = None) -> int:
     """Make the report, print it and save it. The result is the exit code of the script."""
     options = _parser().parse_args(arguments)
@@ -200,6 +274,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
     checks = [
         _check_conversion(options.onnx, options.weights),
         *_check_network(options.onnx, options.weights, options.audio, method),
+        _check_spectrogram(options.audio, method),
     ]
 
     report = format_report(header, inputs, checks)
@@ -691,6 +766,174 @@ def _part_values(graph: onnx.GraphProto) -> list[str]:
         adds_input = [node.op_type for node in after] == ["Add"]
         blocks.append(after[0].output[0] if adds_input else last.output[0])
     return [stem, *blocks, *head]
+
+
+def _check_spectrogram(audio: Sequence[Path], method: DiscogsEffnet) -> Check:
+    """Compare the log-mel spectrogram of the port with Essentia's, on the same samples.
+
+    The two are compared over the frames both have, file by file, then over all the files
+    at once and band by band. The key number is the Euclidean error over all the files,
+    which is undefined when no file has a frame to compare.
+    """
+    made = [_spectrograms(path, method) for path in audio]
+    files = []
+    kept = []
+    # The first frame of each file among the frames compared of all the files, and its name.
+    starts: list[tuple[int, str]] = []
+    compared = 0
+    for file in made:
+        ours, theirs = shared_frames(file.port, file.reference)
+        frames = ours.shape[0]
+        files.append(
+            SpectrogramComparison(
+                name=file.name,
+                reference_frames=file.reference.shape[0],
+                port_frames=file.port.shape[0],
+                error=relative_error(ours, theirs) if frames else None,
+                largest_difference=to_float(mx.max(mx.abs(ours - theirs))) if frames else None,
+            )
+        )
+        if frames:
+            kept.append((ours, theirs))
+            starts.append((compared, file.name))
+            compared += frames
+
+    taken = [file for file in made if file.cut_by_method is not None]
+    lines = [
+        _SPECTROGRAM,
+        "\n",
+        _listing(
+            "the algorithms of the reference, with the parameters they give",
+            [
+                _parameters(_frame_cutter()),
+                _parameters(es.TensorflowInputMusiCNN()),
+            ],
+        ),
+        f"The port is run by MLX on {mx.default_device()}.\n",
+        "\n",
+        f"files whose spectrogram of the port has the values of the method's patches, once "
+        f"cut into patches: {sum(file.cut_by_method is True for file in taken)} of the "
+        f"{len(taken)} the method takes\n",
+        _listing(
+            "files whose spectrogram of the port has not those values",
+            [file.name for file in taken if not file.cut_by_method],
+        ),
+        _listing(
+            "files the method turned away, which have no patches to tell by",
+            [file.name for file in made if file.cut_by_method is None],
+        ),
+        "\n",
+        f"frames of the reference: {sum(file.reference_frames for file in files)}\n",
+        f"frames of the port: {sum(file.port_frames for file in files)}\n",
+        f"frames compared: {compared}\n",
+        f"frames left out: {_left_out(files)}\n",
+        "\n",
+        format_spectrograms(files),
+        "\n",
+    ]
+    if not kept:
+        lines.append("No file has a frame in both versions, so nothing is compared.\n")
+        return Check(
+            name=_SPECTROGRAM_CHECK,
+            quantity=_SPECTROGRAM_QUANTITY,
+            number=None,
+            detail="".join(lines),
+        )
+
+    ours = mx.concatenate([ours for ours, _theirs in kept])
+    theirs = mx.concatenate([theirs for _ours, theirs in kept])
+    error = relative_error(ours, theirs)
+    ours_all, theirs_all = statistics(ours), statistics(theirs)
+    row, band = worst_place(ours, theirs)
+    start, name = max((start, name) for start, name in starts if start <= row)
+    port_value, reference_value = to_float(ours[row, band]), to_float(theirs[row, band])
+    lines += [
+        f"Over the frames compared of all the files, {ours.shape[0]} frames of "
+        f"{ours.shape[1]} bands:\n",
+        f"relative error, Euclidean: {format_number(error.euclidean)}\n",
+        f"relative error, maximum: {format_number(error.maximum)}\n",
+        f"reference: mean {format_number(theirs_all.mean)}, "
+        f"spread {format_number(theirs_all.spread)}\n",
+        f"port: mean {format_number(ours_all.mean)}, spread {format_number(ours_all.spread)}\n",
+        f"largest difference: {format_number(abs(port_value - reference_value))}, in {name}, "
+        f"frame {row - start}, band {band}: the port gives {port_value:.9g} and the "
+        f"reference {reference_value:.9g}\n",
+        "\n",
+        "Each band by itself, over the same frames. Bands are counted from 0, the lowest. An\n"
+        "error is the relative error of the values of the band, and a mean is the mean of the\n"
+        "values of a version in the band.\n",
+        "\n",
+        format_bands(compare_bands(ours, theirs)),
+    ]
+    return Check(
+        name=_SPECTROGRAM_CHECK,
+        quantity=_SPECTROGRAM_QUANTITY,
+        number=error.euclidean,
+        detail="".join(lines),
+    )
+
+
+def _spectrograms(path: Path, method: DiscogsEffnet) -> _Spectrograms:
+    """Decode an audio file as the method wants it, and make both spectrograms of the samples."""
+    samples = decode(path, method.audio)
+    port = log_mel_spectrogram(samples, filterbank=_FILTERBANK, frame=_FRAME, hop=_HOP)
+    try:
+        patches = method.prepare(samples)
+    except AnalysisError:
+        cut_by_method = None
+    else:
+        cut = cut_into_patches(port, size=_PATCH_FRAMES, step=_PATCH_STEP)
+        cut_by_method = cut.shape == patches.shape and bool(mx.array_equal(cut, patches))
+    reference = _reference_spectrogram(samples)
+    mx.eval(port, reference)
+    return _Spectrograms(
+        name=path.name, port=port, reference=reference, cut_by_method=cut_by_method
+    )
+
+
+def _reference_spectrogram(samples: mx.array) -> mx.array:
+    """Make Essentia's spectrogram of some samples, as an array of shape (frames, bands).
+
+    Essentia is given the very numbers the port has, as a NumPy array. The frame cutter
+    keeps its own count of where it is in the samples, so each call gives the next frame,
+    and one with no samples when there are no more. A new one is made for every file.
+    """
+    signal = np.array(samples)
+    cutter = _frame_cutter()
+    to_bands = es.TensorflowInputMusiCNN()
+    rows = []
+    while len(frame := cutter(signal)):
+        rows.append(to_bands(frame))
+    return mx.array(np.array(rows))
+
+
+def _frame_cutter() -> es.FrameCutter:
+    """Make the frame cutter of the reference, with nothing set but the two sizes."""
+    return es.FrameCutter(frameSize=_REFERENCE_FRAME, hopSize=_REFERENCE_HOP)
+
+
+def _parameters(algorithm: es.FrameCutter | es.TensorflowInputMusiCNN) -> str:
+    """Name an Essentia algorithm and give each of its parameters as it reports them itself."""
+    names = algorithm.parameterNames()
+    if not names:
+        return f"{algorithm.name()}: it has no parameters"
+    return f"{algorithm.name()}: " + ", ".join(
+        f"{name} {algorithm.paramValue(name)}" for name in names
+    )
+
+
+def _left_out(files: Sequence[SpectrogramComparison]) -> str:
+    """Say how many frames of each version were left out, and in how many of the files."""
+    beyond = {
+        "the reference": [file.reference_frames - file.port_frames for file in files],
+        "the port": [file.port_frames - file.reference_frames for file in files],
+    }
+    said = [
+        f"{sum(more)} of {version}, in {len(more)} of the files"
+        for version, counts in beyond.items()
+        if (more := [count for count in counts if count > 0])
+    ]
+    return "; ".join(said) if said else "none"
 
 
 def _error(values: mx.array, reference: mx.array) -> RelativeError | None:

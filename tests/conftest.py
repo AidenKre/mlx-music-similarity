@@ -12,8 +12,9 @@ The helpers come in five groups, in this order:
   inside its temporary folder. So nothing a test does can reach the cache of the user. With
   it comes a way to put a file of a method into that folder by hand.
 - Stand-ins, which replace something the package relies on, so that no test depends on file
-  modes, on what is installed on the machine, or on the network. One of them every test is
-  given without naming anything: it fails a test that is about to use the network.
+  modes, on what is installed on the machine, on a program that decodes audio, or on the
+  network. One of them every test is given without naming anything: it fails a test that is
+  about to use the network.
 - Readers, which tell a test something about a value that the value does not show by itself.
 - Methods, which give an analysis method that needs no model, the means to register one, a
   way to have something called at the start of one of its steps, a record of which files
@@ -41,6 +42,7 @@ from mlx_music_similarity.methods import DiscogsEffnet, _base
 from mlx_music_similarity.methods._base import Method
 from mlx_music_similarity.methods.discogs_effnet import _weights
 from mlx_music_similarity.nn._efficientnet import EfficientNetB0
+from mlx_music_similarity.pipeline._runner import Decoder
 
 # How long the wait for a thread to end may take once a test is over, in seconds. A thread
 # ends in a moment unless the test or the code it tests is broken, so this only decides how
@@ -120,6 +122,60 @@ def put_ffmpeg_at(monkeypatch: pytest.MonkeyPatch) -> Callable[[str | None], Non
         monkeypatch.setattr("mlx_music_similarity.audio._ffmpeg.which", which)
 
     return switch
+
+
+class StandInDecoder:
+    """A stand-in for decoding with ffmpeg, which gives each file what a test chose for it.
+
+    Attributes:
+        decoded: The path of each call, added as the call is made.
+    """
+
+    def __init__(self, outcomes: Mapping[str, list[float] | Exception]) -> None:
+        self._outcomes = dict(outcomes)
+        self.decoded: list[Path] = []
+
+    def __call__(self, path: Path, spec: AudioSpec) -> mx.array:
+        """Return the samples chosen for the file at `path`, or raise the error chosen for it."""
+        self.decoded.append(path)
+        outcome = self._outcomes[path.name]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return mx.array(outcome)
+
+    def stop(self) -> None:
+        """Do nothing. A call here is over in a moment, so there is none to end."""
+
+
+@pytest.fixture
+def decode_as(
+    monkeypatch: pytest.MonkeyPatch, put_ffmpeg_at: Callable[[str | None], None]
+) -> Callable[[Mapping[str, list[float] | Exception]], list[Path]]:
+    """Give a function that puts a stand-in where the library has its tracks decoded.
+
+    It takes what decoding gives for each file, under the name of the file without its
+    folder: the samples of the track, or the error to raise for it. From then on, until the
+    test ends, an analysis starts no program. Each track gets what was chosen for its file,
+    and a file that was not named ends the analysis with a `KeyError`. Calling the function
+    again puts a new stand-in in place of the last.
+
+    It returns a list that the path of a track is added to each time the stand-in is asked
+    to decode it, so that a test can see which tracks were decoded, and from where. With one
+    worker the paths are in the order the tracks were decoded in.
+
+    An analysis looks for ffmpeg before it decodes anything, so the function also makes
+    ffmpeg count as installed. A test that wants it missing says so with `put_ffmpeg_at`
+    after calling this.
+    """
+
+    def decode_as(outcomes: Mapping[str, list[float] | Exception]) -> list[Path]:
+        decoder = StandInDecoder(outcomes)
+        stand_in: Decoder = decoder
+        monkeypatch.setattr("mlx_music_similarity.library._library._decoder", stand_in)
+        put_ffmpeg_at("/stand-in/bin/ffmpeg")
+        return decoder.decoded
+
+    return decode_as
 
 
 @pytest.fixture(autouse=True)

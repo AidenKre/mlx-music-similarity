@@ -33,6 +33,8 @@ def test_command_for_a_path_and_16_khz_mono_is_the_whole_decoding_command() -> N
         "/music/track.flac",
         "-map",
         "0:a:0",
+        "-rematrix_maxval",
+        "1.0",
         "-ac",
         "1",
         "-ar",
@@ -41,6 +43,21 @@ def test_command_for_a_path_and_16_khz_mono_is_the_whole_decoding_command() -> N
         "f32le",
         "-",
     ]
+
+
+def test_option_that_holds_the_mix_to_the_level_of_the_channels_is_given_for_the_output() -> None:
+    command = ffmpeg_command(Path("/music/track.flac"), AudioSpec(sample_rate=16_000, channels=1))
+
+    # ffmpeg takes this option in front of the input as well, where it changes nothing. It
+    # works only between the file that is read and the place the audio is written to, which
+    # comes last.
+    source = command.index("/music/track.flac")
+    option = command.index("-rematrix_maxval")
+    assert command[source - 1] == "-i"
+    assert command[option + 1] == "1.0"
+    assert command[-1] == "-"
+    assert source < option
+    assert option + 1 < len(command) - 1
 
 
 def test_ffmpeg_that_is_on_the_system_path_gives_where_it_is(put_ffmpeg_at: PutFfmpegAt) -> None:

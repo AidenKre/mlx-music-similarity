@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Sequence
 from contextlib import suppress
-from operator import itemgetter
+from operator import attrgetter
 from pathlib import Path
 from threading import Lock, Thread
 from typing import NamedTuple, Protocol
@@ -103,6 +103,17 @@ class _Placed[T](NamedTuple):
 _QUEUED_BATCHES = 4
 
 
+class _Failure[T](NamedTuple):
+    """A track that failed for a reason of its own."""
+
+    # Its place among the tracks given, which puts the failures in order.
+    place: int
+    # What identifies it.
+    track: T
+    # What was wrong with it.
+    error: Exception
+
+
 class _Decoders[T]:
     """The threads that decode and prepare the tracks, and put each of them on the queue.
 
@@ -145,7 +156,7 @@ class _Decoders[T]:
         self._stopped = False
         # How many of the threads have not ended yet.
         self._running = 0
-        self._failures: list[tuple[int, T, Exception]] = []
+        self._failures: list[_Failure[T]] = []
         # The errors that ended a thread, which are not about any one track.
         self._unexpected: list[BaseException] = []
 
@@ -186,7 +197,7 @@ class _Decoders[T]:
             error: What was wrong with it.
         """
         with self._lock:
-            self._failures.append((place, track, error))
+            self._failures.append(_Failure(place, track, error))
         self._timings.count_failed()
 
     def raise_unexpected(self) -> None:
@@ -203,7 +214,8 @@ class _Decoders[T]:
         This is for when every thread has ended and the calling thread notes no more.
         """
         # Each failure is noted with the place of its track among the tracks given.
-        return [(track, error) for _, track, error in sorted(self._failures, key=itemgetter(0))]
+        in_order = sorted(self._failures, key=attrgetter("place"))
+        return [(failure.track, failure.error) for failure in in_order]
 
     def _work(self) -> None:
         """Decode and prepare one track after another until none is left. A thread runs this."""

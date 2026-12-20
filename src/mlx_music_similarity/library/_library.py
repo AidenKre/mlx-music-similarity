@@ -26,6 +26,7 @@ from mlx_music_similarity.library._reports import (
     SetPathsReport,
 )
 from mlx_music_similarity.library._tracks import TrackState, TrackTable
+from mlx_music_similarity.methods._assets import check_files
 from mlx_music_similarity.methods._base import (
     DEFAULT_METHOD_NAME,
     Method,
@@ -421,8 +422,8 @@ class Library:
         The problems listed under Raises are looked for in that order, and the first one
         found is raised, with the library as it was. A malformed call is turned away also
         when there is no track to analyse, and so is one that is not forced and names another
-        method than the library's. ffmpeg is looked for only when there is a track to
-        analyse. When there is none, the report is empty.
+        method than the library's. ffmpeg and the files of the method are looked for only
+        when there is a track to analyse. When there is none, the report is empty.
 
         When the call is ended early, by Ctrl-C or by an error that is not about one track,
         that is raised and there is no report. The library can be used as before. The tracks
@@ -461,58 +462,67 @@ class Library:
                 package has, whether the call names that method or none.
             MissingDependencyError: If there is a track to analyse and ffmpeg is not
                 installed.
+            MissingWeightsError: If there is a track to analyse and a file that the method
+                needs is not in the folder of the method, or does not hold the contents
+                expected. The files are those of the version of the method that this package
+                has. The message gives the path of each such file, and `download` fetches
+                them.
         """
+        # 1. Check the arguments.
         if isinstance(workers, bool) or not isinstance(workers, int):
             raise TypeError(f"workers must be an int, not {type(workers).__name__}")
         if not isinstance(force, bool):
             raise TypeError(f"force must be a bool, not {type(force).__name__}")
-        # The method is looked up before the number of workers is, so that an argument of a
-        # wrong type is reported before one with a wrong value.
+        # Looked up before `workers` is checked, so a wrong type comes before a wrong value.
         named = None if method is None else find_method(method)
         if workers < 1:
             raise ValueError(f"workers must be at least 1, not {workers}")
+
+        # 2. Check that the method asked for may be used on this library.
         held = self.method
         if not force and named is not None and held is not None and named != held:
             raise _mismatch(held, named)
+
+        # 3. Pick the tracks to analyse. With none, there is nothing more to do.
         if force:
             tracks = [(track.key, track.path) for track in self._tracks]
         else:
             tracks = list(self.pending().items())
         if not tracks:
             return AnalyzeReport([], {})
+
+        # 4. Check that the work can be done: the method, ffmpeg and the method's files.
         chosen = _method_to_analyze_with(named, held)
         if not force and held is not None and chosen != held:
-            # A named method that is not the library's was turned away further up, so the
-            # method wanted is the library's, and the package has it in another version.
+            # A named method was turned away in step 2, so this is the library's own
+            # method, which the package has in another version.
             raise _mismatch(held, None)
         check_default_decoder()
-        # Whether the vectors this run gives can stand beside the ones the tracks have. A
-        # library that has analysed tracks and no method does not know where their vectors
-        # came from. They cannot be shown to come from the method of this run, and may not
-        # even have the length of its vectors, so they count as those of another method.
+        # Read once here, not again for each track.
+        check_files(chosen)
+
+        # 5. Get the library ready. Nothing has been changed before this step.
+        # A library with analysed tracks and no method cannot show where its vectors came
+        # from, so they count as another method's.
         same_method = held is not None and chosen == held
         if force and not same_method:
-            # Nothing is discarded before this point, so a call that is turned away leaves
-            # every vector in place. From here on every track is pending, and the library
-            # without a method until `keep` gives it one.
+            # Every track is now pending, and the library has no method until `keep` sets one.
             self._discard_analysis(key for key, _ in tracks)
 
         def keep(key: str | int, vector: mx.array) -> None:
-            # Each vector is stored when the pipeline hands it over, so a run that ends
-            # early keeps the tracks it finished. A library without a method is given the
-            # one of this run with the vector, so that a run which analyses no track leaves
-            # it without. That is also how a forced run brings another method in, having
-            # discarded every vector. Otherwise the library keeps its method: this run's is
-            # equal to it.
+            # Stored as each vector arrives, so a run that ends early keeps what it finished.
+            # A library without a method gets this run's method with its first vector.
             self._renew_vector(key, vector)
             if not same_method:
                 self._method = chosen
 
+        # 6. Do the work.
         failed = dict(analyze_tracks(tracks, chosen, workers, keep, decode=_decoder))
+
+        # 7. Tidy up, and report.
         if force:
-            # A track that failed still has the vector it had before a forced run with the
-            # method of the library. The pipeline says which tracks failed only here, at the
-            # end of a run, so this is where they lose their vectors, all in one step.
+            # A track that failed kept its old vector until now, because the pipeline
+            # reports failures only at the end of a run.
             self._discard_analysis(failed)
         return AnalyzeReport([key for key, _ in tracks if key not in failed], failed)
 

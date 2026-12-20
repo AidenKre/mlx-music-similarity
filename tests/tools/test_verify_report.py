@@ -10,6 +10,7 @@ and no file.
 
 import math
 import re
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import mlx.core as mx
@@ -19,6 +20,7 @@ from tools.discogs_effnet._report import (
     BandComparison,
     Check,
     ErrorGroup,
+    FormComparison,
     Header,
     InputFile,
     ModelFile,
@@ -28,13 +30,16 @@ from tools.discogs_effnet._report import (
     SpectrogramComparison,
     Statistics,
     Tie,
+    VectorComparison,
     align_samples,
     closest_array,
     compare_bands,
+    compare_rankings,
     compare_samples,
     cosine_distances,
     detect_offset,
     format_bands,
+    format_forms,
     format_groups,
     format_header,
     format_inputs,
@@ -44,10 +49,15 @@ from tools.discogs_effnet._report import (
     format_samples,
     format_spectrograms,
     format_summary,
+    format_vectors,
     group_errors,
     match_arrays,
+    nearest_first,
+    pairwise_cosine_distances,
+    rank_correlation,
     relative_error,
     shared_frames,
+    source_of,
     statistics,
     worst_place,
 )
@@ -202,6 +212,51 @@ ERROR_GROUPS = [
     ErrorGroup(name="codec flac", files=3, typical=1e-03, worst=2e-03, worst_file="first.flac"),
     ErrorGroup(
         name="codec mp3", files=12, typical=3e-03, worst=4e-03, worst_file="the second one.mp3"
+    ),
+]
+
+# The vectors of two files, each with the file of another recording nearest to it. The first
+# is 2e-06 from the reference where its neighbour is 0.5 away, which is a ratio of 4e-06, and
+# the second 3e-06 where its neighbour is 0.25 away, a ratio of 1.2e-05.
+VECTOR_COMPARISONS = [
+    VectorComparison(
+        name="first.flac",
+        reference_patches=89,
+        port_patches=89,
+        distance=2e-06,
+        same_samples_distance=1e-09,
+        error=RelativeError(euclidean=1e-03, maximum=2e-03),
+        nearest="the second one.mp3",
+        nearest_distance=0.5,
+    ),
+    VectorComparison(
+        name="the second one.mp3",
+        reference_patches=2925,
+        port_patches=2926,
+        distance=3e-06,
+        same_samples_distance=4e-09,
+        error=RelativeError(euclidean=3e-03, maximum=4e-03),
+        nearest="first.flac",
+        nearest_distance=0.25,
+    ),
+]
+
+FORM_COMPARISONS = [
+    FormComparison(
+        first="song__mono.flac",
+        second="song__mono.mp3",
+        differ_in="codec",
+        reference_distance=1e-04,
+        first_distance=2e-06,
+        second_distance=3e-06,
+    ),
+    FormComparison(
+        first="song__mono.flac",
+        second="song__stereo at 48.mp3",
+        differ_in="codec, sample rate, channels",
+        reference_distance=4e-04,
+        first_distance=2e-06,
+        second_distance=5e-06,
     ),
 ]
 
@@ -687,6 +742,191 @@ def test_cosine_distance_of_a_row_of_zeros_is_not_a_number() -> None:
 def test_cosine_distances_of_arrays_of_different_shapes_are_refused() -> None:
     with pytest.raises(ValueError, match=r"\(2, 3\).*\(3,\)"):
         cosine_distances(mx.zeros((2, 3)), mx.ones((3,)))
+
+
+# How far apart the directions of every two rows are.
+
+
+def test_pairwise_cosine_distances_have_a_value_for_every_two_rows() -> None:
+    rows = mx.array([[1.0, 0.0], [0.0, 2.0], [-3.0, 0.0]])
+
+    distances = pairwise_cosine_distances(rows)
+
+    assert distances.shape == (3, 3)
+    assert distances.flatten().tolist() == pytest.approx(
+        [0.0, 1.0, 2.0, 1.0, 0.0, 1.0, 2.0, 1.0, 0.0], abs=TOLERANCE
+    )
+
+
+def test_pairwise_cosine_distance_of_rows_that_nearly_agree_is_not_lost_to_rounding() -> None:
+    # As for two rows above: the cosine is 5e-9 below 1, less than the step of float32 at 1.
+    distances = pairwise_cosine_distances(mx.array([[1.0, 1e-4], [1.0, 0.0]]))
+
+    assert distances[0, 1].item() == pytest.approx(5e-9, rel=1e-3)
+    assert distances[1, 0].item() == pytest.approx(5e-9, rel=1e-3)
+
+
+def test_pairwise_cosine_distances_of_an_array_that_is_not_rows_are_refused() -> None:
+    with pytest.raises(ValueError, match=r"\(2, 3, 4\)"):
+        pairwise_cosine_distances(mx.zeros((2, 3, 4)))
+
+
+# The recording a file is a form of.
+
+
+def test_source_of_a_file_is_its_name_up_to_the_double_underscore() -> None:
+    assert source_of("jazz__stereo_48000.mp3") == "jazz"
+
+
+def test_source_of_a_file_ends_at_the_first_double_underscore_of_its_name() -> None:
+    assert source_of("jazz__live__mono.flac") == "jazz"
+
+
+def test_single_underscore_does_not_end_the_source_of_a_file() -> None:
+    assert source_of("slow_jazz__mono_44100.flac") == "slow_jazz"
+
+
+def test_file_named_without_a_double_underscore_is_its_own_source() -> None:
+    assert source_of("jazz_mono.flac") == "jazz_mono.flac"
+
+
+# Places put in order, the nearest first.
+
+
+def test_places_are_put_in_order_from_the_nearest_to_the_furthest() -> None:
+    assert nearest_first([0.5, 0.1, 0.9, 0.3], [0, 1, 2, 3]) == [1, 3, 0, 2]
+
+
+def test_only_the_places_asked_for_are_put_in_order() -> None:
+    assert nearest_first([0.5, 0.1, 0.9, 0.3], [2, 0, 3]) == [3, 0, 2]
+
+
+def test_places_that_are_equally_near_stay_in_the_order_they_were_given_in() -> None:
+    assert nearest_first([0.5, 0.1, 0.5, 0.5], [3, 0, 1, 2]) == [1, 3, 0, 2]
+
+
+def test_no_place_asked_for_gives_no_place_in_order() -> None:
+    assert nearest_first([0.5, 0.1], []) == []
+
+
+# How far two lists of numbers put their places in the same order.
+
+
+def test_rank_correlation_of_lists_in_the_same_order_is_one() -> None:
+    assert rank_correlation([0.1, 0.2, 0.9], [10.0, 20.0, 21.0]) == pytest.approx(1.0)
+
+
+def test_rank_correlation_of_lists_in_opposite_orders_is_minus_one() -> None:
+    assert rank_correlation([0.1, 0.2, 0.9], [3.0, 2.0, 1.0]) == pytest.approx(-1.0)
+
+
+def test_rank_correlation_is_the_pairs_in_the_same_order_less_the_others_over_all_pairs() -> None:
+    # Of the three pairs of places, the first and second, and the first and third, are in
+    # the same order in both lists, and the second and third are not: (2 - 1) / 3.
+    assert rank_correlation([1.0, 2.0, 3.0], [1.0, 3.0, 2.0]) == pytest.approx(1 / 3)
+
+
+def test_pair_that_is_level_in_one_list_counts_for_neither_side() -> None:
+    # The first and second are level in the values. The other two pairs are in the same
+    # order in both lists: (2 - 0) / 3.
+    assert rank_correlation([1.0, 1.0, 2.0], [1.0, 2.0, 3.0]) == pytest.approx(2 / 3)
+
+
+def test_rank_correlation_of_fewer_than_two_numbers_is_undefined() -> None:
+    assert rank_correlation([1.0], [2.0]) is None
+    assert rank_correlation([], []) is None
+
+
+def test_rank_correlation_of_lists_of_different_lengths_is_refused() -> None:
+    with pytest.raises(ValueError, match=r"3.*2"):
+        rank_correlation([1.0, 2.0, 3.0], [1.0, 2.0])
+
+
+# The order of the other files about one file, under two versions.
+
+
+def test_ranking_has_the_same_nearest_file_when_both_versions_have_one_file_nearest() -> None:
+    # About the file at place 0, both versions have the file at place 2 nearest.
+    ranking = compare_rankings([0.0, 0.5, 0.2, 0.9], [0.0, 0.3, 0.1, 0.2], place=0)
+
+    assert ranking.same_nearest
+
+
+def test_ranking_has_another_nearest_file_when_the_versions_have_different_files_nearest() -> None:
+    ranking = compare_rankings([0.0, 0.5, 0.2, 0.9], [0.0, 0.1, 0.3, 0.2], place=0)
+
+    assert not ranking.same_nearest
+
+
+def test_file_itself_takes_no_part_in_the_ranking_about_it() -> None:
+    # The file is at place 1. Going by the numbers alone it would be the nearest in one
+    # version and the furthest in the other.
+    ranking = compare_rankings([0.5, 0.0, 0.2, 0.9], [0.3, 7.0, 0.1, 0.4], place=1)
+
+    assert ranking.same_nearest
+    assert ranking.same_first_three
+    assert ranking.correlation == pytest.approx(1.0)
+
+
+def test_first_three_are_the_same_when_they_are_the_same_files_in_the_same_order() -> None:
+    # About place 0 the order is 2, 1, 4, 3, 5 in one version and 2, 1, 4, 5, 3 in the
+    # other: the versions part ways after the third.
+    ranking = compare_rankings(
+        [0.0, 0.2, 0.1, 0.9, 0.3, 0.95], [0.0, 0.2, 0.1, 0.95, 0.3, 0.9], place=0
+    )
+
+    assert ranking.same_first_three
+
+
+def test_first_three_are_not_the_same_when_two_of_them_change_places() -> None:
+    # The nearest is the file at place 2 in both, and the second and third change places.
+    ranking = compare_rankings([0.0, 0.2, 0.1, 0.3], [0.0, 0.3, 0.1, 0.2], place=0)
+
+    assert ranking.same_nearest
+    assert not ranking.same_first_three
+
+
+def test_ranking_comes_with_the_rank_correlation_of_the_other_files() -> None:
+    # The other files are at places 1, 2 and 3. One of their three pairs is in another
+    # order in the second version.
+    ranking = compare_rankings([0.0, 0.1, 0.2, 0.3], [0.0, 0.1, 0.3, 0.2], place=0)
+
+    assert ranking.correlation == pytest.approx(1 / 3)
+
+
+def test_ranking_about_the_only_file_has_nothing_that_differs_and_no_correlation() -> None:
+    ranking = compare_rankings([0.0], [0.0], place=0)
+
+    assert ranking.same_nearest
+    assert ranking.same_first_three
+    assert ranking.correlation is None
+
+
+def test_rankings_of_different_numbers_of_files_are_refused() -> None:
+    with pytest.raises(ValueError, match=r"3.*2"):
+        compare_rankings([0.0, 0.1, 0.2], [0.0, 0.1], place=0)
+
+
+# The vectors of one file, set against how far the nearest other recording is.
+
+
+def test_ratio_is_the_distance_from_the_reference_over_that_to_the_nearest_recording() -> None:
+    first, second = VECTOR_COMPARISONS
+
+    assert first.ratio == pytest.approx(2e-06 / 0.5)
+    assert second.ratio == pytest.approx(3e-06 / 0.25)
+
+
+def test_file_with_no_other_recording_has_no_ratio() -> None:
+    alone = replace(VECTOR_COMPARISONS[0], nearest=None, nearest_distance=None)
+
+    assert alone.ratio is None
+
+
+def test_ratio_is_undefined_when_the_nearest_other_recording_is_no_distance_away() -> None:
+    on_top = replace(VECTOR_COMPARISONS[0], nearest_distance=0.0)
+
+    assert on_top.ratio is None
 
 
 # The offset between two copies of a signal.
@@ -1513,6 +1753,106 @@ def test_groups_table_says_so_when_a_group_has_no_error() -> None:
     group = ErrorGroup(name="codec mp3", files=1, typical=None, worst=None, worst_file=None)
 
     assert cells(format_groups([group]))[2] == ["codec mp3", "1", *["not compared"] * 3]
+
+
+# The table of the vectors of the files.
+
+
+def test_vectors_table_has_a_row_for_each_file_under_two_rows_of_headings() -> None:
+    assert cells(format_vectors(VECTOR_COMPARISONS)) == [
+        ["file", "patches", "1 - cosine", "relative error", "nearest other recording", "ratio"],
+        [
+            "",
+            "reference",
+            "port",
+            "end to end",
+            "same samples",
+            "Euclidean",
+            "maximum",
+            "file",
+            "1 - cosine",
+        ],
+        [
+            "first.flac",
+            "89",
+            "89",
+            "2.000e-06",
+            "1.000e-09",
+            "1.000e-03",
+            "2.000e-03",
+            "the second one.mp3",
+            "5.000e-01",
+            "4.000e-06",
+        ],
+        [
+            "the second one.mp3",
+            "2925",
+            "2926",
+            "3.000e-06",
+            "4.000e-09",
+            "3.000e-03",
+            "4.000e-03",
+            "first.flac",
+            "2.500e-01",
+            "1.200e-05",
+        ],
+    ]
+
+
+def test_vectors_table_starts_each_column_at_the_same_place_in_every_row() -> None:
+    over, under, first, second = format_vectors(VECTOR_COMPARISONS).splitlines()
+
+    assert over.index("patches") == under.index("reference") == second.index("2925")
+    assert over.index("1 - cosine") == under.index("end to end") == first.index("2.000e-06")
+    assert over.index("relative error") == under.index("Euclidean") == first.index("1.000e-03")
+    assert over.index("nearest other") == under.index("file") == second.index("first.flac")
+    assert over.index("ratio") == first.index("4.000e-06") == second.index("1.200e-05")
+
+
+def test_vectors_table_says_so_when_a_file_has_no_other_recording() -> None:
+    alone = replace(VECTOR_COMPARISONS[0], nearest=None, nearest_distance=None)
+
+    assert cells(format_vectors([alone]))[2][-3:] == ["none", "none", "undefined"]
+
+
+def test_vectors_table_says_so_when_nothing_was_made_of_the_reference_samples() -> None:
+    turned_away = replace(VECTOR_COMPARISONS[0], same_samples_distance=None)
+
+    assert cells(format_vectors([turned_away]))[2][3:5] == ["2.000e-06", "not compared"]
+
+
+# The table of the forms of the recordings.
+
+
+def test_forms_table_has_a_row_for_each_pair_of_forms_under_two_rows_of_headings() -> None:
+    assert cells(format_forms(FORM_COMPARISONS)) == [
+        ["first file", "second file", "differ in", "1 - cosine"],
+        [
+            "",
+            "reference, between the two",
+            "port from reference, first file",
+            "port from reference, second file",
+        ],
+        ["song__mono.flac", "song__mono.mp3", "codec", "1.000e-04", "2.000e-06", "3.000e-06"],
+        [
+            "song__mono.flac",
+            "song__stereo at 48.mp3",
+            "codec, sample rate, channels",
+            "4.000e-04",
+            "2.000e-06",
+            "5.000e-06",
+        ],
+    ]
+
+
+def test_forms_table_starts_each_column_at_the_same_place_in_every_row() -> None:
+    over, under, first, second = format_forms(FORM_COMPARISONS).splitlines()
+
+    assert over.index("second file") == first.index("song__mono.mp3")
+    assert over.index("differ in") == first.index("codec") == second.index("codec, sample")
+    assert over.index("1 - cosine") == under.index("reference") == first.index("1.000e-04")
+    assert under.index("port from reference, first") == second.index("2.000e-06")
+    assert under.index("port from reference, second") == second.index("5.000e-06")
 
 
 # The summary.

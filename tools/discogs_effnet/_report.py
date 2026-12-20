@@ -80,8 +80,54 @@ _GROUP_HEADINGS = (
     ("", "", "typical", "worst", "file of the worst"),
 )
 
-# What a table has where nothing was compared, where no offset was found, and where a
-# version has no samples to have a peak.
+# The two rows of headings of the table of the vectors of the files, and of the table of the
+# forms of the recordings.
+_VECTOR_HEADINGS = (
+    (
+        "file",
+        "patches",
+        "",
+        "1 - cosine",
+        "",
+        "relative error",
+        "",
+        "nearest other recording",
+        "",
+        "ratio",
+    ),
+    (
+        "",
+        "reference",
+        "port",
+        "end to end",
+        "same samples",
+        "Euclidean",
+        "maximum",
+        "file",
+        "1 - cosine",
+        "",
+    ),
+)
+_FORM_HEADINGS = (
+    ("first file", "second file", "differ in", "1 - cosine", "", ""),
+    (
+        "",
+        "",
+        "",
+        "reference, between the two",
+        "port from reference, first file",
+        "port from reference, second file",
+    ),
+)
+
+# What comes between the source of an audio file and its form, in the name of the file.
+_FORM_DIVIDER = "__"
+
+# How many of the files nearest to a file are looked at together, in their order.
+_FIRST_FEW = 3
+
+# What a table has where nothing was compared, where no offset was found, and where there is
+# nothing to name: a version without samples has no peak, and a file may have no neighbour.
 _NOT_COMPARED = "not compared"
 _NOT_FOUND = "not found"
 _NONE = "none"
@@ -389,6 +435,95 @@ class ErrorGroup:
     worst_file: str | None
 
 
+@dataclass(frozen=True)
+class VectorComparison:
+    """How the port's vector of one audio file compares with the reference's.
+
+    A distance here is between the directions of two vectors: 1 less the cosine of the angle
+    between them, which is what the package ranks tracks by.
+
+    Attributes:
+        name: The name of the file, without its folder.
+        reference_patches: How many patches the reference made of the file.
+        port_patches: How many the port made.
+        distance: The distance between the port's vector and the reference's, each made from
+            the file by its own means.
+        same_samples_distance: The distance from the reference's vector of the vector the
+            port makes of the reference's samples, in which the decoding takes no part.
+            `None` when the port made no vector of those samples.
+        error: The error of the port's vector against the reference's.
+        nearest: The name of the file of another recording whose reference vector is nearest
+            to the reference vector of this file, or `None` when there is no other recording.
+        nearest_distance: The distance between those two reference vectors, or `None` in the
+            same case.
+    """
+
+    name: str
+    reference_patches: int
+    port_patches: int
+    distance: float
+    same_samples_distance: float | None
+    error: RelativeError
+    nearest: str | None
+    nearest_distance: float | None
+
+    @property
+    def ratio(self) -> float | None:
+        """The port's distance from the reference over the distance to the nearest recording.
+
+        Well below 1, the port cannot change which recordings are nearest to this one. It is
+        `None` when there is no other recording, and when the nearest one is no distance
+        away, which leaves nothing to divide by.
+        """
+        if not self.nearest_distance:
+            return None
+        return self.distance / self.nearest_distance
+
+
+@dataclass(frozen=True)
+class FormComparison:
+    """How far apart the reference has two forms of one recording, beside the port's distances.
+
+    The distances are 1 less a cosine, as in `VectorComparison`.
+
+    Attributes:
+        first: The name of the file of one form.
+        second: The name of the file of the other.
+        differ_in: What sets the two files apart, such as "codec".
+        reference_distance: The distance between the reference's vectors of the two files.
+        first_distance: The distance between the port's vector of the first file and the
+            reference's vector of it.
+        second_distance: The same of the second file.
+    """
+
+    first: str
+    second: str
+    differ_in: str
+    reference_distance: float
+    first_distance: float
+    second_distance: float
+
+
+@dataclass(frozen=True)
+class RankingComparison:
+    """How two versions agree on the order of the other files about one file.
+
+    Each version puts the other files in order from the nearest to the file to the furthest.
+
+    Attributes:
+        same_nearest: Whether both versions have the same file nearest. It is true when
+            there is no other file.
+        same_first_three: Whether both versions have the same three files nearest, in the
+            same order, or the same files in the same order when there are fewer others.
+        correlation: The rank correlation between the two orders, as `rank_correlation`
+            gives it, or `None` when there are fewer than two other files.
+    """
+
+    same_nearest: bool
+    same_first_three: bool
+    correlation: float | None
+
+
 def relative_error(values: mx.array, reference: mx.array) -> RelativeError:
     """Measure how far `values` is from `reference`, over all their values at once.
 
@@ -549,6 +684,132 @@ def cosine_distances(values: mx.array, reference: mx.array) -> mx.array:
     _refuse_different_shapes(values, reference)
     apart = _unit_rows(values) - _unit_rows(reference)
     return mx.sum(mx.square(apart), axis=1) / 2
+
+
+def pairwise_cosine_distances(rows: mx.array) -> mx.array:
+    """Give, for every two rows, 1 less the cosine of the angle between them.
+
+    The distance between row i and row j is at (i, j) and at (j, i), and a row is 0 from
+    itself. Each is worked out as `cosine_distances` does it, so the digits of a small
+    distance are kept. A row of zeros has no direction, and its distances are not numbers.
+
+    Nothing is evaluated here: the result is worked out when the caller asks for it.
+
+    Args:
+        rows: A floating-point array of shape (rows, size).
+
+    Returns:
+        An array of shape (rows, rows).
+
+    Raises:
+        ValueError: If the array is not two-dimensional.
+    """
+    if rows.ndim != 2:
+        raise ValueError(
+            f"distances are taken between the rows of a two-dimensional array, and this one "
+            f"has shape {rows.shape}"
+        )
+    units = _unit_rows(rows)
+    apart = mx.expand_dims(units, 1) - mx.expand_dims(units, 0)
+    return mx.sum(mx.square(apart), axis=2) / 2
+
+
+def source_of(name: str) -> str:
+    """Give the recording an audio file is a form of, going by the name of the file.
+
+    A file is named after its recording and its form, with a double underscore between the
+    two, as in "jazz__stereo_48000.mp3". The source is what stands before the first double
+    underscore. A name without one is a source by itself, so such a file is a form of no
+    recording that another file is a form of.
+    """
+    return name.split(_FORM_DIVIDER, 1)[0]
+
+
+def nearest_first(distances: Sequence[float], among: Sequence[int]) -> list[int]:
+    """Put places in order of their distances, the nearest first.
+
+    Args:
+        distances: A distance for each place, counted from 0.
+        among: The places to put in order. The others take no part.
+
+    Returns:
+        The places of `among`, from the one with the smallest distance to the one with the
+        largest. Places with the same distance stay in the order they were given in.
+    """
+    return sorted(among, key=distances.__getitem__)
+
+
+def rank_correlation(values: Sequence[float], reference: Sequence[float]) -> float | None:
+    """Measure how far two lists of numbers put their places in the same order.
+
+    This is Kendall's rank correlation, in the form known as tau-a. Every two places make
+    a pair. A pair agrees when the list that has the larger number at one of its places has
+    it there in the other list too, and disagrees when the other list has it at the other
+    place. A pair that is level in either list does neither. The result is the number of
+    pairs that agree less the number that disagree, over the number of all pairs. So it is
+    1 for lists in the same order, -1 for lists in opposite orders, and about 0 for orders
+    that have nothing to do with each other. Only the order of the numbers counts, and not
+    their sizes.
+
+    Args:
+        values: The numbers of one list.
+        reference: The numbers of the other, as many, place for place.
+
+    Returns:
+        The correlation, or `None` for lists of fewer than two numbers, which have no pair.
+
+    Raises:
+        ValueError: If the lists have different lengths.
+    """
+    if len(values) != len(reference):
+        raise ValueError(
+            f"lists of different lengths cannot be compared place for place: the values "
+            f"are {len(values)} and the reference is {len(reference)}"
+        )
+    count = len(values)
+    pairs = count * (count - 1) // 2
+    if not pairs:
+        return None
+    balance = sum(
+        _sign(values[first] - values[second]) * _sign(reference[first] - reference[second])
+        for first in range(count)
+        for second in range(first + 1, count)
+    )
+    return balance / pairs
+
+
+def compare_rankings(
+    values: Sequence[float], reference: Sequence[float], *, place: int
+) -> RankingComparison:
+    """Compare the orders in which two versions have the other files about one file.
+
+    Each version gives the distance of every file from the one file. The other files are
+    put in order by those distances, the nearest first, files at the same distance in the
+    order of their places. The one file itself is left out, whatever its distances.
+
+    Args:
+        values: The distance of each file from the one file in one version, by the place of
+            the file among the files.
+        reference: The same in the other version.
+        place: The place of the one file.
+
+    Raises:
+        ValueError: If the two versions have different numbers of files.
+    """
+    if len(values) != len(reference):
+        raise ValueError(
+            f"rankings of different numbers of files cannot be compared: the values have "
+            f"{len(values)} and the reference has {len(reference)}"
+        )
+    others = [other for other in range(len(values)) if other != place]
+    ours, theirs = nearest_first(values, others), nearest_first(reference, others)
+    return RankingComparison(
+        same_nearest=ours[:1] == theirs[:1],
+        same_first_three=ours[:_FIRST_FEW] == theirs[:_FIRST_FEW],
+        correlation=rank_correlation(
+            [values[other] for other in others], [reference[other] for other in others]
+        ),
+    )
 
 
 def detect_offset(
@@ -993,6 +1254,67 @@ def format_groups(groups: Sequence[ErrorGroup]) -> str:
     )
 
 
+def format_vectors(files: Sequence[VectorComparison]) -> str:
+    """Lay out the vectors of the files as a table, one row for each under two of headings.
+
+    A row gives how many patches each version made, the distance of the port's vector from
+    the reference's, end to end and then from the same samples, the two errors of the
+    vector, the file of the nearest other recording with its distance, and the ratio of the
+    first distance to that one. A distance from the same samples that was not worked out is
+    printed as "not compared". For a file with no other recording, the file and its distance
+    are printed as "none". A ratio there is none of is printed as "undefined".
+    """
+    return _table(
+        [
+            *_VECTOR_HEADINGS,
+            *(
+                (
+                    file.name,
+                    str(file.reference_patches),
+                    str(file.port_patches),
+                    format_number(file.distance),
+                    _NOT_COMPARED
+                    if file.same_samples_distance is None
+                    else format_number(file.same_samples_distance),
+                    *_error_cells(file.error),
+                    _NONE if file.nearest is None else file.nearest,
+                    _NONE
+                    if file.nearest_distance is None
+                    else format_number(file.nearest_distance),
+                    format_number(file.ratio),
+                )
+                for file in files
+            ),
+        ]
+    )
+
+
+def format_forms(pairs: Sequence[FormComparison]) -> str:
+    """Lay out pairs of forms of a recording as a table, one row for each under two of headings.
+
+    A row gives the two files, what sets them apart, the distance between the reference's
+    vectors of the two, and the distance of the port's vector from the reference's for the
+    first file and then for the second.
+    """
+    return _table(
+        [
+            *_FORM_HEADINGS,
+            *(
+                (
+                    pair.first,
+                    pair.second,
+                    pair.differ_in,
+                    *map(
+                        format_number,
+                        (pair.reference_distance, pair.first_distance, pair.second_distance),
+                    ),
+                )
+                for pair in pairs
+            ),
+        ]
+    )
+
+
 def format_summary(checks: Sequence[Check]) -> str:
     """Give one line for each check: its name, what its key number measures, and the number.
 
@@ -1044,6 +1366,11 @@ def _refuse_different_shapes(values: mx.array, reference: mx.array) -> None:
 def _unit_rows(rows: mx.array) -> mx.array:
     """Give each row of `rows` divided by its length, so that its length is 1."""
     return rows / mx.sqrt(mx.sum(mx.square(rows), axis=1, keepdims=True))
+
+
+def _sign(number: float) -> int:
+    """Give 1 for a number above zero, -1 for one below, and 0 for zero."""
+    return (number > 0) - (number < 0)
 
 
 def _slid_products(under: mx.array, laid: mx.array) -> mx.array:

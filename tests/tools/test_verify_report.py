@@ -18,25 +18,33 @@ import pytest
 from tools.discogs_effnet._report import (
     BandComparison,
     Check,
+    ErrorGroup,
     Header,
     InputFile,
     ModelFile,
     PartComparison,
     RelativeError,
+    SampleComparison,
     SpectrogramComparison,
     Statistics,
     Tie,
+    align_samples,
     closest_array,
     compare_bands,
+    compare_samples,
     cosine_distances,
+    detect_offset,
     format_bands,
+    format_groups,
     format_header,
     format_inputs,
     format_number,
     format_parts,
     format_report,
+    format_samples,
     format_spectrograms,
     format_summary,
+    group_errors,
     match_arrays,
     relative_error,
     shared_frames,
@@ -153,6 +161,50 @@ SPECTROGRAMS = [
     ),
 ]
 
+# The samples a reference makes of a file, four to a second. Their squares add up to 70, and
+# the largest of them, whatever its sign, is 4. No two stretches of them are alike, so they
+# fit a copy of themselves at one shift only.
+SAMPLES = [1.0, -2.0, 3.0, -4.0, 2.0, -1.0, 4.0, -3.0, 1.0, -2.0, 2.0, -1.0]
+SAMPLE_RATE = 4
+# The same with one sample changed: the fourth, which is 2 more.
+CHANGED = [1.0, -2.0, 3.0, -2.0, 2.0, -1.0, 4.0, -3.0, 1.0, -2.0, 2.0, -1.0]
+
+SAMPLE_COMPARISONS = [
+    SampleComparison(
+        name="first.flac",
+        reference_samples=48000,
+        port_samples=48003,
+        offset=3,
+        compared=48000,
+        error=RelativeError(euclidean=1e-03, maximum=2e-03),
+        largest_difference=5e-04,
+        largest_difference_at=1.5,
+        reference_peak=0.5,
+        port_peak=0.25,
+        correlation_shortfall=6e-07,
+    ),
+    SampleComparison(
+        name="the second one.mp3",
+        reference_samples=2903307,
+        port_samples=2903300,
+        offset=-12,
+        compared=2903295,
+        error=RelativeError(euclidean=3e-03, maximum=4e-03),
+        largest_difference=7e-04,
+        largest_difference_at=181.25,
+        reference_peak=1.0,
+        port_peak=1.5,
+        correlation_shortfall=8e-07,
+    ),
+]
+
+ERROR_GROUPS = [
+    ErrorGroup(name="codec flac", files=3, typical=1e-03, worst=2e-03, worst_file="first.flac"),
+    ErrorGroup(
+        name="codec mp3", files=12, typical=3e-03, worst=4e-03, worst_file="the second one.mp3"
+    ),
+]
+
 CHECKS = [
     Check(
         name="decoding",
@@ -178,6 +230,16 @@ CHECKS = [
 def cells(text: str) -> list[list[str]]:
     """Split each line of a table into its cells, which two spaces or more keep apart."""
     return [re.split(r" {2,}", line) for line in text.splitlines()]
+
+
+def noise(count: int, seed: int = 0) -> mx.array:
+    """Give `count` samples of noise, the same ones on every run and others for each seed."""
+    return mx.random.normal((count,), key=mx.random.key(seed))
+
+
+def tone(count: int, period: int) -> mx.array:
+    """Give `count` samples of a steady tone that comes round again every `period` samples."""
+    return mx.sin(mx.arange(count) * (2 * math.pi / period))
 
 
 # The error between two arrays.
@@ -627,6 +689,451 @@ def test_cosine_distances_of_arrays_of_different_shapes_are_refused() -> None:
         cosine_distances(mx.zeros((2, 3)), mx.ones((3,)))
 
 
+# The offset between two copies of a signal.
+
+
+def test_offset_of_a_copy_that_has_the_signal_later_is_the_shift_as_a_positive_number() -> None:
+    signal = noise(20000)
+
+    # Sample n of the reference is sample n + 300 of the values.
+    offset = detect_offset(signal, signal[300:], max_shift=512, stretch=4096)
+
+    assert offset == 300
+
+
+def test_offset_of_a_copy_that_has_the_signal_earlier_is_the_shift_as_a_negative_number() -> None:
+    signal = noise(20000)
+
+    # Sample n of the reference is sample n - 300 of the values.
+    offset = detect_offset(signal[300:], signal, max_shift=512, stretch=4096)
+
+    assert offset == -300
+
+
+def test_offset_of_identical_signals_is_zero() -> None:
+    signal = noise(20000)
+
+    assert detect_offset(signal, signal, max_shift=512, stretch=4096) == 0
+
+
+@pytest.mark.parametrize("shift", [512, -512])
+def test_offset_as_large_as_the_largest_shift_looked_for_is_found(shift: int) -> None:
+    signal = noise(20000)
+    values, reference = (signal, signal[shift:]) if shift > 0 else (signal[-shift:], signal)
+
+    assert detect_offset(values, reference, max_shift=512, stretch=4096) == shift
+
+
+def test_offset_is_found_between_copies_that_differ_by_a_gain_and_a_little_noise() -> None:
+    # Two decoders give copies like these: one a little louder, and neither quite the other.
+    signal = noise(20000)
+    values = 1.05 * signal + 0.05 * noise(20000, seed=1)
+
+    assert detect_offset(values, signal[300:], max_shift=512, stretch=4096) == 300
+
+
+def test_offset_is_found_in_signals_of_over_a_million_samples() -> None:
+    signal = noise(1_200_000)
+    values = 0.95 * signal + 0.05 * noise(1_200_000, seed=1)
+
+    assert detect_offset(values[250:], signal, max_shift=1024, stretch=65536) == -250
+
+
+def test_offset_is_read_from_a_stretch_in_the_middle_and_nothing_outside_it() -> None:
+    # A stretch of 1000 samples about the middle is slid 400 samples either way, which keeps
+    # it well within the 4000 samples in which the two signals are copies of each other.
+    # Outside those they have nothing to do with each other.
+    signal = noise(10000)
+    inside = (mx.arange(10000) >= 3000) & (mx.arange(10000) < 7000)
+    values = mx.where(inside, signal, noise(10000, seed=1))
+    reference = mx.where(inside, signal, noise(10000, seed=2))
+
+    assert detect_offset(values[40:], reference, max_shift=400, stretch=1000) == -40
+
+
+def test_offset_of_signals_of_different_lengths_is_read_from_the_middle_of_the_shorter() -> None:
+    signal = noise(20000)
+
+    # The reference stops 8000 samples before the values do.
+    offset = detect_offset(signal, signal[300:12300], max_shift=512, stretch=4096)
+
+    assert offset == 300
+
+
+def test_offset_of_a_signal_that_repeats_is_the_shift_nearest_zero_that_fits() -> None:
+    # A tone that comes round every 100 samples fits itself as well 30 samples on as 70
+    # samples back, or 130 on, and so on.
+    signal = tone(20000, period=100)
+
+    assert detect_offset(signal, signal[30:], max_shift=512, stretch=4096) == 30
+
+
+def test_offset_of_identical_signals_that_repeat_is_zero() -> None:
+    signal = tone(20000, period=100)
+
+    assert detect_offset(signal, signal, max_shift=512, stretch=4096) == 0
+
+
+def test_offset_between_shifts_that_fit_alike_either_way_is_the_positive_one() -> None:
+    # Half a turn on and half a turn back are the same for a tone.
+    signal = tone(20000, period=100)
+
+    assert detect_offset(signal, signal[50:], max_shift=512, stretch=4096) == 50
+
+
+def test_signals_too_short_to_slide_a_stretch_over_have_no_offset() -> None:
+    # With 512 samples either side there are 1025 shifts to try, and a stretch has to hold
+    # at least as many samples: 2049 samples in all, which is one more than these have.
+    signal = noise(2048)
+
+    assert detect_offset(signal, signal, max_shift=512, stretch=4096) is None
+
+
+def test_shortest_signals_a_stretch_can_be_slid_over_have_an_offset() -> None:
+    signal = noise(2049)
+
+    assert detect_offset(signal, signal, max_shift=512, stretch=4096) == 0
+
+
+def test_silent_reference_has_no_offset() -> None:
+    assert detect_offset(noise(20000), mx.zeros((20000,)), max_shift=512, stretch=4096) is None
+
+
+def test_silent_values_have_no_offset() -> None:
+    assert detect_offset(mx.zeros((20000,)), noise(20000), max_shift=512, stretch=4096) is None
+
+
+def test_values_that_are_silent_at_some_of_the_shifts_are_fitted_at_the_others() -> None:
+    # The stretch is the 4001 samples from 7999 on. Laid 2000 samples back, and 1999, it
+    # has nothing but the silence the values start with against it.
+    signal = noise(20000)
+    values = mx.where(mx.arange(20000) < 10001, 0.0, signal)
+
+    assert detect_offset(values, signal, max_shift=2000, stretch=4001) == 0
+
+
+def test_offset_of_signals_that_are_not_one_dimensional_is_refused() -> None:
+    with pytest.raises(ValueError, match=r"\(2, 8\).*\(16,\)"):
+        detect_offset(mx.zeros((2, 8)), mx.zeros((16,)), max_shift=1, stretch=4)
+
+
+def test_stretch_with_fewer_samples_than_there_are_shifts_to_try_is_refused() -> None:
+    with pytest.raises(ValueError, match=r"1024.*1025"):
+        detect_offset(noise(20000), noise(20000), max_shift=512, stretch=1024)
+
+
+def test_largest_shift_below_zero_is_refused() -> None:
+    with pytest.raises(ValueError, match="-1"):
+        detect_offset(noise(20000), noise(20000), max_shift=-1, stretch=4096)
+
+
+# The samples two versions both have, once one is moved by the offset.
+
+
+def test_values_that_come_later_lose_their_first_samples_to_the_offset() -> None:
+    values = mx.array([9.0, 8.0, 1.0, 2.0, 3.0])
+    reference = mx.array([1.0, 2.0, 3.0])
+
+    kept, kept_reference = align_samples(values, reference, 2)
+
+    assert kept.tolist() == [1.0, 2.0, 3.0]
+    assert kept_reference.tolist() == [1.0, 2.0, 3.0]
+
+
+def test_values_that_come_earlier_cost_the_reference_its_first_samples() -> None:
+    values = mx.array([3.0, 4.0, 5.0])
+    reference = mx.array([1.0, 2.0, 3.0, 4.0, 5.0])
+
+    kept, kept_reference = align_samples(values, reference, -2)
+
+    assert kept.tolist() == [3.0, 4.0, 5.0]
+    assert kept_reference.tolist() == [3.0, 4.0, 5.0]
+
+
+def test_samples_past_the_end_of_the_other_version_are_left_out() -> None:
+    values = mx.array([9.0, 1.0, 2.0, 3.0, 4.0])
+    reference = mx.array([1.0, 2.0])
+
+    kept, kept_reference = align_samples(values, reference, 1)
+
+    assert kept.tolist() == [1.0, 2.0]
+    assert kept_reference.tolist() == [1.0, 2.0]
+
+
+def test_samples_with_no_offset_are_paired_from_the_first() -> None:
+    kept, kept_reference = align_samples(mx.array([1.0, 2.0, 3.0]), mx.array([4.0, 5.0]), 0)
+
+    assert kept.tolist() == [1.0, 2.0]
+    assert kept_reference.tolist() == [4.0, 5.0]
+
+
+def test_offset_past_the_end_of_the_values_leaves_no_sample_to_share() -> None:
+    kept, kept_reference = align_samples(mx.array([1.0, 2.0]), mx.array([1.0, 2.0]), 5)
+
+    assert kept.shape == (0,)
+    assert kept_reference.shape == (0,)
+
+
+# The samples of one file, compared.
+
+
+def test_sample_comparison_gives_how_many_samples_each_version_has() -> None:
+    comparison = compare_samples(
+        "a.flac",
+        mx.array([9.0, *SAMPLES]),
+        mx.array(SAMPLES),
+        sample_rate=SAMPLE_RATE,
+        max_shift=1,
+        stretch=8,
+    )
+
+    assert comparison.name == "a.flac"
+    assert comparison.reference_samples == 12
+    assert comparison.port_samples == 13
+
+
+def test_sample_comparison_gives_the_offset_and_how_many_samples_it_leaves_to_compare() -> None:
+    comparison = compare_samples(
+        "a.flac",
+        mx.array([9.0, *SAMPLES]),
+        mx.array(SAMPLES),
+        sample_rate=SAMPLE_RATE,
+        max_shift=1,
+        stretch=8,
+    )
+
+    assert comparison.offset == 1
+    assert comparison.compared == 12
+
+
+def test_copy_that_is_only_shifted_has_no_error_once_aligned() -> None:
+    comparison = compare_samples(
+        "a.flac",
+        mx.array(SAMPLES[1:]),
+        mx.array(SAMPLES),
+        sample_rate=SAMPLE_RATE,
+        max_shift=1,
+        stretch=8,
+    )
+
+    assert comparison.offset == -1
+    assert comparison.compared == 11
+    assert comparison.error == RelativeError(euclidean=0.0, maximum=0.0)
+
+
+def test_sample_comparison_gives_the_error_over_the_samples_compared() -> None:
+    comparison = compare_samples(
+        "a.flac",
+        mx.array([9.0, *CHANGED]),
+        mx.array(SAMPLES),
+        sample_rate=SAMPLE_RATE,
+        max_shift=1,
+        stretch=8,
+    )
+
+    assert comparison.error is not None
+    assert comparison.error.euclidean == pytest.approx(2 / math.sqrt(70), abs=TOLERANCE)
+    assert comparison.error.maximum == pytest.approx(2 / 4, abs=TOLERANCE)
+
+
+def test_sample_comparison_gives_the_largest_difference_and_its_time_in_the_reference() -> None:
+    # The values lack the first two samples of the reference, so the one that was changed,
+    # the fourth of the reference, is the second of the samples compared. Four samples to
+    # a second put the fourth sample three quarters of a second in.
+    comparison = compare_samples(
+        "a.flac",
+        mx.array(CHANGED[2:]),
+        mx.array(SAMPLES),
+        sample_rate=SAMPLE_RATE,
+        max_shift=2,
+        stretch=5,
+    )
+
+    assert comparison.offset == -2
+    assert comparison.largest_difference == pytest.approx(2.0, abs=TOLERANCE)
+    assert comparison.largest_difference_at == pytest.approx(0.75, abs=TOLERANCE)
+
+
+def test_time_of_the_largest_difference_is_not_moved_by_an_offset_of_the_values() -> None:
+    comparison = compare_samples(
+        "a.flac",
+        mx.array([9.0, *CHANGED]),
+        mx.array(SAMPLES),
+        sample_rate=SAMPLE_RATE,
+        max_shift=1,
+        stretch=8,
+    )
+
+    assert comparison.largest_difference_at == pytest.approx(0.75, abs=TOLERANCE)
+
+
+def test_peak_of_each_version_is_taken_over_all_its_samples_without_their_signs() -> None:
+    # The 9 is not among the samples compared, and the 4 of the reference is negative.
+    comparison = compare_samples(
+        "a.flac",
+        mx.array([9.0, *SAMPLES]),
+        mx.array(SAMPLES),
+        sample_rate=SAMPLE_RATE,
+        max_shift=1,
+        stretch=8,
+    )
+
+    assert comparison.port_peak == pytest.approx(9.0, abs=TOLERANCE)
+    assert comparison.reference_peak == pytest.approx(4.0, abs=TOLERANCE)
+
+
+def test_version_that_is_only_louder_correlates_fully_and_has_an_error() -> None:
+    comparison = compare_samples(
+        "a.flac",
+        2 * mx.array(SAMPLES),
+        mx.array(SAMPLES),
+        sample_rate=SAMPLE_RATE,
+        max_shift=1,
+        stretch=8,
+    )
+
+    assert comparison.correlation_shortfall == pytest.approx(0.0, abs=TOLERANCE)
+    assert comparison.error is not None
+    assert comparison.error.euclidean == pytest.approx(1.0, abs=TOLERANCE)
+
+
+def test_correlation_shortfall_is_one_less_the_correlation_of_the_samples_compared() -> None:
+    # Each has a mean of 0, and their products add up to 0, so they do not correlate.
+    comparison = compare_samples(
+        "a.flac",
+        mx.array([1.0, 1.0, -1.0, -1.0]),
+        mx.array([1.0, -1.0, 1.0, -1.0]),
+        sample_rate=SAMPLE_RATE,
+        max_shift=0,
+        stretch=4,
+    )
+
+    assert comparison.correlation_shortfall == pytest.approx(1.0, abs=TOLERANCE)
+
+
+def test_correlation_is_taken_about_the_mean_of_each_version() -> None:
+    # Without its mean of 10, the first is the second.
+    comparison = compare_samples(
+        "a.flac",
+        mx.array([11.0, 9.0, 11.0, 9.0]),
+        mx.array([1.0, -1.0, 1.0, -1.0]),
+        sample_rate=SAMPLE_RATE,
+        max_shift=0,
+        stretch=4,
+    )
+
+    assert comparison.correlation_shortfall == pytest.approx(0.0, abs=TOLERANCE)
+
+
+def test_versions_with_no_offset_to_find_are_compared_as_they_are() -> None:
+    # They are too short for a shift of 512 samples to be looked for.
+    comparison = compare_samples(
+        "a.flac",
+        mx.array(CHANGED),
+        mx.array(SAMPLES),
+        sample_rate=SAMPLE_RATE,
+        max_shift=512,
+        stretch=4096,
+    )
+
+    assert comparison.offset is None
+    assert comparison.compared == 12
+    assert comparison.error is not None
+    assert comparison.error.euclidean == pytest.approx(2 / math.sqrt(70), abs=TOLERANCE)
+    assert comparison.largest_difference_at == pytest.approx(0.75, abs=TOLERANCE)
+
+
+def test_silent_reference_leaves_the_correlation_undefined() -> None:
+    comparison = compare_samples(
+        "a.flac",
+        mx.array(SAMPLES),
+        mx.zeros((12,)),
+        sample_rate=SAMPLE_RATE,
+        max_shift=1,
+        stretch=8,
+    )
+
+    assert comparison.offset is None
+    assert comparison.error == RelativeError(euclidean=None, maximum=None)
+    assert comparison.correlation_shortfall is None
+    assert comparison.reference_peak == 0.0
+
+
+def test_version_without_samples_leaves_nothing_to_compare() -> None:
+    comparison = compare_samples(
+        "a.flac",
+        mx.array(SAMPLES),
+        mx.zeros((0,)),
+        sample_rate=SAMPLE_RATE,
+        max_shift=1,
+        stretch=8,
+    )
+
+    assert comparison == SampleComparison(
+        name="a.flac",
+        reference_samples=0,
+        port_samples=12,
+        offset=None,
+        compared=0,
+        error=None,
+        largest_difference=None,
+        largest_difference_at=None,
+        reference_peak=None,
+        port_peak=4.0,
+        correlation_shortfall=None,
+    )
+
+
+# The errors of the files of a group.
+
+
+def test_typical_error_of_a_group_is_the_middle_one_of_its_files() -> None:
+    group = group_errors("codec mp3", {"a.mp3": 3e-03, "b.mp3": 1e-03, "c.mp3": 9e-01})
+
+    assert group.typical == pytest.approx(3e-03, abs=TOLERANCE)
+
+
+def test_typical_error_of_an_even_number_of_files_is_halfway_between_the_middle_two() -> None:
+    group = group_errors(
+        "codec mp3", {"a.mp3": 3e-03, "b.mp3": 1e-03, "c.mp3": 9e-01, "d.mp3": 5e-03}
+    )
+
+    assert group.typical == pytest.approx(4e-03, abs=TOLERANCE)
+
+
+def test_worst_error_of_a_group_comes_with_the_file_that_has_it() -> None:
+    group = group_errors("codec mp3", {"a.mp3": 3e-03, "b.mp3": 9e-01, "c.mp3": 1e-03})
+
+    assert group.worst == pytest.approx(9e-01, abs=TOLERANCE)
+    assert group.worst_file == "b.mp3"
+
+
+def test_first_file_given_is_the_worst_among_those_with_the_same_error() -> None:
+    group = group_errors("codec mp3", {"a.mp3": 1e-03, "b.mp3": 3e-03, "c.mp3": 3e-03})
+
+    assert group.worst_file == "b.mp3"
+
+
+def test_group_has_its_name_and_counts_every_file_given() -> None:
+    group = group_errors("codec mp3", {"a.mp3": 3e-03, "b.mp3": None, "c.mp3": 1e-03})
+
+    assert group.name == "codec mp3"
+    assert group.files == 3
+
+
+def test_file_without_an_error_takes_no_part_in_the_errors_of_its_group() -> None:
+    group = group_errors("codec mp3", {"a.mp3": 3e-03, "b.mp3": None, "c.mp3": 1e-03})
+
+    assert group.typical == pytest.approx(2e-03, abs=TOLERANCE)
+    assert group.worst_file == "a.mp3"
+
+
+def test_group_whose_files_have_no_error_has_none_itself() -> None:
+    group = group_errors("codec mp3", {"a.mp3": None})
+
+    assert group == ErrorGroup(name="codec mp3", files=1, typical=None, worst=None, worst_file=None)
+
+
 # Numbers as the report prints them.
 
 
@@ -837,6 +1344,175 @@ def test_bands_table_prints_an_error_that_is_undefined_as_the_word() -> None:
     )
 
     assert cells(format_bands([band]))[2][:3] == ["7", "undefined", "undefined"]
+
+
+# The table of the samples of the files.
+
+
+def test_samples_table_has_a_row_for_each_file_under_two_rows_of_headings() -> None:
+    assert cells(format_samples(SAMPLE_COMPARISONS)) == [
+        [
+            "file",
+            "samples",
+            "offset",
+            "compared",
+            "relative error",
+            "largest",
+            "peak",
+            "1 - correlation",
+        ],
+        [
+            "",
+            "reference",
+            "port",
+            "difference",
+            "Euclidean",
+            "maximum",
+            "difference",
+            "at",
+            "reference",
+            "port",
+        ],
+        [
+            "first.flac",
+            "48000",
+            "48003",
+            "3",
+            "3",
+            "48000",
+            "1.000e-03",
+            "2.000e-03",
+            "5.000e-04",
+            "1.500 s",
+            "5.000e-01",
+            "2.500e-01",
+            "6.000e-07",
+        ],
+        [
+            "the second one.mp3",
+            "2903307",
+            "2903300",
+            "-7",
+            "-12",
+            "2903295",
+            "3.000e-03",
+            "4.000e-03",
+            "7.000e-04",
+            "181.250 s",
+            "1.000e+00",
+            "1.500e+00",
+            "8.000e-07",
+        ],
+    ]
+
+
+def test_samples_table_starts_each_column_at_the_same_place_in_every_row() -> None:
+    over, under, first, second = format_samples(SAMPLE_COMPARISONS).splitlines()
+
+    assert over.index("samples") == under.index("reference") == second.index("2903307")
+    assert over.index("offset") == first.index("3 ", over.index("offset")) == second.index("-12")
+    assert over.index("relative error") == under.index("Euclidean") == first.index("1.000e-03")
+    assert over.index("peak") == under.rindex("reference") == second.index("1.000e+00")
+    assert over.index("1 - correlation") == first.index("6.000e-07")
+
+
+def test_samples_table_says_so_when_no_offset_was_found() -> None:
+    file = SampleComparison(
+        name="short.flac",
+        reference_samples=12,
+        port_samples=12,
+        offset=None,
+        compared=12,
+        error=RelativeError(euclidean=1e-03, maximum=2e-03),
+        largest_difference=5e-04,
+        largest_difference_at=0.75,
+        reference_peak=0.5,
+        port_peak=0.25,
+        correlation_shortfall=6e-07,
+    )
+
+    assert cells(format_samples([file]))[2][3:6] == ["0", "not found", "12"]
+
+
+def test_samples_table_says_so_when_a_file_has_no_sample_to_compare() -> None:
+    file = SampleComparison(
+        name="empty.flac",
+        reference_samples=0,
+        port_samples=12,
+        offset=None,
+        compared=0,
+        error=None,
+        largest_difference=None,
+        largest_difference_at=None,
+        reference_peak=None,
+        port_peak=0.25,
+        correlation_shortfall=None,
+    )
+
+    assert cells(format_samples([file]))[2] == [
+        "empty.flac",
+        "0",
+        "12",
+        "12",
+        "not found",
+        "0",
+        *["not compared"] * 4,
+        "none",
+        "2.500e-01",
+        "not compared",
+    ]
+
+
+def test_samples_table_prints_a_correlation_that_is_undefined_as_the_word() -> None:
+    file = SampleComparison(
+        name="silent.flac",
+        reference_samples=12,
+        port_samples=12,
+        offset=None,
+        compared=12,
+        error=RelativeError(euclidean=None, maximum=None),
+        largest_difference=5e-04,
+        largest_difference_at=0.75,
+        reference_peak=0.0,
+        port_peak=0.25,
+        correlation_shortfall=None,
+    )
+
+    assert cells(format_samples([file]))[2][6:] == [
+        "undefined",
+        "undefined",
+        "5.000e-04",
+        "0.750 s",
+        "0.000e+00",
+        "2.500e-01",
+        "undefined",
+    ]
+
+
+# The table of the groups.
+
+
+def test_groups_table_has_a_row_for_each_group_under_two_rows_of_headings() -> None:
+    assert cells(format_groups(ERROR_GROUPS)) == [
+        ["group", "files", "relative error, Euclidean"],
+        ["", "typical", "worst", "file of the worst"],
+        ["codec flac", "3", "1.000e-03", "2.000e-03", "first.flac"],
+        ["codec mp3", "12", "3.000e-03", "4.000e-03", "the second one.mp3"],
+    ]
+
+
+def test_groups_table_starts_each_column_at_the_same_place_in_every_row() -> None:
+    over, under, first, second = format_groups(ERROR_GROUPS).splitlines()
+
+    assert over.index("files") == first.index("3 ") == second.index("12")
+    assert over.index("relative error") == under.index("typical") == first.index("1.000e-03")
+    assert under.index("file of the worst") == second.index("the second one.mp3")
+
+
+def test_groups_table_says_so_when_a_group_has_no_error() -> None:
+    group = ErrorGroup(name="codec mp3", files=1, typical=None, worst=None, worst_file=None)
+
+    assert cells(format_groups([group]))[2] == ["codec mp3", "1", *["not compared"] * 3]
 
 
 # The summary.

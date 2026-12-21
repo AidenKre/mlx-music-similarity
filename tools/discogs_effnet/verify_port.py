@@ -18,7 +18,7 @@ import platform
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from importlib.metadata import version
@@ -31,20 +31,26 @@ import onnx
 import onnxruntime as ort
 from _report import (
     Check,
+    ErrorGroup,
     Header,
     InputFile,
     ModelFile,
     PartComparison,
     RelativeError,
+    SampleComparison,
     SpectrogramComparison,
     closest_array,
     compare_bands,
+    compare_samples,
     cosine_distances,
     format_bands,
+    format_groups,
     format_number,
     format_parts,
     format_report,
+    format_samples,
     format_spectrograms,
+    group_errors,
     match_arrays,
     relative_error,
     shared_frames,
@@ -55,7 +61,7 @@ from onnx import numpy_helper
 
 from mlx_music_similarity._files import check_file
 from mlx_music_similarity._mlx import flattened_parameters, load_safetensors, to_float, to_list
-from mlx_music_similarity.audio._ffmpeg import decode, find_ffmpeg
+from mlx_music_similarity.audio._ffmpeg import decode, ffmpeg_command, find_ffmpeg
 from mlx_music_similarity.errors import AnalysisError, MissingDependencyError
 from mlx_music_similarity.methods import DiscogsEffnet
 from mlx_music_similarity.methods.discogs_effnet._method import (
@@ -189,6 +195,90 @@ _SPECTROGRAM = (
     "that 1 + 10000 times the energy of the band differs by a factor of 10 to the power d.\n"
 )
 
+# The names of the two checks of the decoding, and what the key number of each measures.
+# The second is only in a report when some file has an offset.
+_DECODING_CHECK = "decoding and resampling"
+_DECODING_QUANTITY = "largest relative error of the samples of a file once aligned, Euclidean"
+_OFFSET_CHECK = "decoding offset"
+_OFFSET_QUANTITY = "offset furthest from zero, in samples"
+
+# The sample rate Essentia's loader is asked for. It is written out here and not taken from
+# the method, whose own description of the audio makes the port's side, so that a wrong
+# number of the method cannot be on both sides at once.
+_REFERENCE_SAMPLE_RATE = 16000
+
+# The parameter of the loader that sets how well it resamples, and the value every file is
+# compared against a second time: the fastest the loader has, and the least exact.
+_QUALITY = "resampleQuality"
+_FAST_QUALITY = 4
+
+# How the offset between two versions of a file is looked for: the largest shift either
+# way, and how many samples it is read from. At 16 kHz these are 64 ms and about 4 s. A
+# frame of an MP3 file is 1152 samples at the rate of the file, which is some 400 at 16 kHz,
+# and what an MP3 encoder puts before the audio is of that order: a decoder that kept it
+# where the other dropped it would be within these shifts twice over.
+_MAX_SHIFT = 1024
+_STRETCH = 65536
+
+# What stands for the audio file in the command of the port that the report shows.
+_ANY_FILE = Path("AUDIO")
+
+# What the check of the decoding says first: what each side is, and how they are compared.
+_DECODING = (
+    "Each audio file is turned into mono samples twice, by the port and by the reference,\n"
+    "and the two are compared sample by sample. The two decode and resample with different\n"
+    "programs, so they are not expected to agree to rounding. This section measures how far\n"
+    "apart they are and what the distance depends on, and judges nothing.\n"
+    "\n"
+    "The port: the package's own decoding, given the description of the audio that the\n"
+    "method holds. It runs the ffmpeg program once for a file, which decodes the file, mixes\n"
+    "its channels into one and resamples it. The command is given below.\n"
+    "\n"
+    "The reference: Essentia's MonoLoader, which Essentia documents as loading the audio of\n"
+    "a file, mixing it down to mono, and resampling it when the file has another sample rate\n"
+    "than the one asked for. It is given the file and the sample rate, and nothing else.\n"
+    f"Essentia documents the {_QUALITY} of the loader as a whole number from 0, which\n"
+    "resamples best, to 4, which is fast and approximates linearly. The reference is the\n"
+    "loader with this left as the loader has it. Every file is compared a second time,\n"
+    f"against the loader with it at {_FAST_QUALITY}: audio for this model may be loaded that way\n"
+    "elsewhere, which was not looked into here, and the second comparison shows how much\n"
+    "the setting matters. Both loaders are listed below with every parameter as the loader\n"
+    "itself gives it, but for the name of the file.\n"
+    "\n"
+    "The offset. One version may have the audio a few samples later than the other, and\n"
+    "every sample would then differ though nothing but the timing did. So the offset is\n"
+    "found first. A stretch of the reference's samples about the middle of the file,\n"
+    f"{_STRETCH} of them or fewer in a short file, is laid against the port's samples at every\n"
+    f"shift of a whole number of samples up to {_MAX_SHIFT} either way, and the offset is the\n"
+    "shift at which the two correlate best. It is above zero when the port has the audio\n"
+    "later than the reference. Shifts whose correlation is within 0.0001 of the best count\n"
+    "as fitting alike, and the one nearest zero is taken. A signal that repeats needs this:\n"
+    "a steady tone fits a copy of itself at every whole number of its periods. An offset of\n"
+    "a part of a sample is not found. It stays in the samples and shows as an error. The\n"
+    "one exception is a steady tone, which a whole number of samples may fit better than\n"
+    "zero does, when that number is close to some number of periods of the tone and the\n"
+    "part of a sample together. That number is then given as the offset.\n"
+    "\n"
+    "The port's samples are then moved by the offset, and the two versions are compared\n"
+    "over the samples both have, whose number is in the column 'compared'. Under 'samples',\n"
+    "'difference' is how many more samples the port has than the reference. An error is\n"
+    "relative and taken over all the samples compared at once. Euclidean: the size of the\n"
+    "difference over the size of the reference. Maximum: the largest difference at one\n"
+    "sample over the largest value of the reference. The largest difference is between the\n"
+    "two values of one sample, without its sign, and 'at' is the time of that sample in the\n"
+    "reference. A peak is the largest value of a version, without its sign, over all its\n"
+    "samples, compared or not. Full scale is 1, so a version that stops at 1 where the\n"
+    "other goes beyond has clipped. The last column is 1 less the correlation between the\n"
+    "samples compared. Versions that differ by a factor and nothing else, as when one is\n"
+    "louder, have 0 there, and their difference shows in the errors and the peaks.\n"
+    "\n"
+    "Under each table of the files, the files are put into groups by what each step should\n"
+    "depend on: the codec for the decoding, the sample rate of the file for the resampling,\n"
+    "and the number of channels for the mixing into one. Every file is in one group of each\n"
+    "kind. The typical error of a group is the median of the Euclidean errors of its files,\n"
+    "and the worst is the largest of them.\n"
+)
+
 
 @dataclass(frozen=True)
 class _Batch:
@@ -275,6 +365,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         _check_conversion(options.onnx, options.weights),
         *_check_network(options.onnx, options.weights, options.audio, method),
         _check_spectrogram(options.audio, method),
+        *_check_decoding(options.audio, inputs, method),
     ]
 
     report = format_report(header, inputs, checks)
@@ -912,9 +1003,191 @@ def _frame_cutter() -> es.FrameCutter:
     return es.FrameCutter(frameSize=_REFERENCE_FRAME, hopSize=_REFERENCE_HOP)
 
 
-def _parameters(algorithm: es.FrameCutter | es.TensorflowInputMusiCNN) -> str:
-    """Name an Essentia algorithm and give each of its parameters as it reports them itself."""
-    names = algorithm.parameterNames()
+def _check_decoding(
+    audio: Sequence[Path], inputs: Sequence[InputFile], method: DiscogsEffnet
+) -> list[Check]:
+    """Compare the samples the port makes of each audio file with those of Essentia's loader.
+
+    Every file is decoded once by the package and loaded twice by Essentia, as the
+    reference and at the fastest resampling the loader has. The port's samples are compared
+    with each, after the offset between the two is found and taken out. The result is one
+    check, whose key number is the largest Euclidean error of a file against the reference,
+    and a second check when some file has an offset other than zero. When a file has no
+    error against the reference, because nothing of it was compared or because the error
+    is undefined, there is no saying which file is the worst: the key number is then
+    undefined, and what it measures names the first such file.
+    """
+    # What each way of loading is called in the report, and the quality it is asked for,
+    # where `None` leaves the quality as the loader has it. The reference comes first.
+    left_alone = _loader(audio[0], None).paramValue(_QUALITY)
+    ways = {
+        f"the reference, MonoLoader with {_QUALITY} left at {left_alone}": None,
+        f"MonoLoader with {_QUALITY} at {_FAST_QUALITY}": _FAST_QUALITY,
+    }
+    compared: dict[str, list[SampleComparison]] = {way: [] for way in ways}
+    for path in audio:
+        port = decode(path, method.audio)
+        for way, quality in ways.items():
+            compared[way].append(
+                compare_samples(
+                    path.name,
+                    port,
+                    mx.array(_loader(path, quality)()),
+                    sample_rate=_REFERENCE_SAMPLE_RATE,
+                    max_shift=_MAX_SHIFT,
+                    stretch=_STRETCH,
+                )
+            )
+
+    lines = [
+        _DECODING,
+        "\n",
+        _listing(
+            f"the command of the port, where {_ANY_FILE} stands for the file",
+            [" ".join(ffmpeg_command(_ANY_FILE, method.audio))],
+        ),
+        _listing(
+            "the loaders of Essentia, with the parameters they give",
+            [
+                _parameters(_loader(audio[0], quality), without={"filename"})
+                for quality in ways.values()
+            ],
+        ),
+    ]
+    for way, files in compared.items():
+        lines += ["\n", *_decoding_tables(way, files, inputs)]
+
+    reference = next(iter(compared.values()))
+    errors = {file.name: None if file.error is None else file.error.euclidean for file in reference}
+    known = {name: error for name, error in errors.items() if error is not None}
+    number: float | None
+    if len(known) == len(errors):
+        worst = max(known, key=known.__getitem__)
+        number = known[worst]
+        quantity = f"{_DECODING_QUANTITY} ({worst})"
+    else:
+        number = None
+        without = next(name for name in errors if name not in known)
+        quantity = f"{_DECODING_QUANTITY} ({without} has none)"
+    checks = [Check(name=_DECODING_CHECK, quantity=quantity, number=number, detail="".join(lines))]
+    offsets = _check_offsets(compared)
+    if offsets is not None:
+        checks.append(offsets)
+    return checks
+
+
+def _loader(path: Path, quality: int | None) -> es.MonoLoader:
+    """Make Essentia's loader of one file as mono at the sample rate of the reference.
+
+    Nothing else is set, unless a quality of resampling is given.
+    """
+    settings = {} if quality is None else {_QUALITY: quality}
+    return es.MonoLoader(filename=str(path), sampleRate=_REFERENCE_SAMPLE_RATE, **settings)
+
+
+def _decoding_tables(
+    way: str, files: Sequence[SampleComparison], inputs: Sequence[InputFile]
+) -> list[str]:
+    """Lay out how the port's samples compare with one way of loading the files.
+
+    The result is the lines of that part of the section: the table of the files, what the
+    table shows about lengths and offsets in a few counts, and the table of the groups.
+    """
+    count = len(files)
+    same_length = sum(file.port_samples == file.reference_samples for file in files)
+    in_step = sum(file.offset == 0 for file in files)
+    return [
+        f"Against {way}:\n",
+        "\n",
+        format_samples(files),
+        "\n",
+        f"files with as many samples in both versions: {same_length} of {count}\n",
+        f"files with an offset of 0: {in_step} of {count}\n",
+        _listing(
+            "files with another offset",
+            [f"{file.name}: {file.offset}" for file in files if file.offset],
+        ),
+        _listing(
+            "files with no offset found, which are compared as they are",
+            [file.name for file in files if file.offset is None],
+        ),
+        _listing(
+            f"files whose offset is the largest looked for, {_MAX_SHIFT} either way, and may "
+            f"stand for a larger one",
+            [file.name for file in files if file.offset in (_MAX_SHIFT, -_MAX_SHIFT)],
+        ),
+        "\n",
+        format_groups(_groups(files, inputs)),
+    ]
+
+
+def _groups(files: Sequence[SampleComparison], inputs: Sequence[InputFile]) -> list[ErrorGroup]:
+    """Put the files into groups of one codec, one sample rate and one number of channels.
+
+    The groups of a kind are in the order in which the files first show them. The error
+    of a file is its Euclidean one, and a file without one is counted in its groups.
+    """
+    kinds: dict[str, Callable[[InputFile], str]] = {
+        "codec": lambda file: file.codec,
+        "sample rate of the file": lambda file: f"{file.sample_rate} Hz",
+        "channels of the file": lambda file: str(file.channels),
+    }
+    errors = [None if file.error is None else file.error.euclidean for file in files]
+    return [
+        group_errors(
+            f"{kind} {value}",
+            {
+                described.name: error
+                for described, error in zip(inputs, errors, strict=True)
+                if of(described) == value
+            },
+        )
+        for kind, of in kinds.items()
+        for value in dict.fromkeys(map(of, inputs))
+    ]
+
+
+def _check_offsets(compared: Mapping[str, Sequence[SampleComparison]]) -> Check | None:
+    """Make the check that says some file has an offset, or `None` when no file has one.
+
+    Its key number is the offset furthest from zero, with its sign, of any file against any
+    way of loading it, and its section lists every offset that is not zero.
+    """
+    found = [
+        (file.offset, file.name, way)
+        for way, files in compared.items()
+        for file in files
+        if file.offset
+    ]
+    if not found:
+        return None
+    furthest, name, way = max(found, key=lambda offset: abs(offset[0]))
+    detail = (
+        "An offset is by how many samples the port has the audio later than the other\n"
+        "version, and is below zero when it has it earlier. How it is found, and what it\n"
+        "means for a steady tone, is in the section before this.\n"
+        "\n"
+    ) + _listing(
+        "offsets other than 0",
+        [f"{file}, against {against}: {offset}" for offset, file, against in found],
+    )
+    return Check(
+        name=_OFFSET_CHECK,
+        quantity=f"{_OFFSET_QUANTITY} ({name}, against {way})",
+        number=furthest,
+        detail=detail,
+    )
+
+
+def _parameters(
+    algorithm: es.FrameCutter | es.TensorflowInputMusiCNN | es.MonoLoader,
+    without: Collection[str] = (),
+) -> str:
+    """Name an Essentia algorithm and give each of its parameters as it reports them itself.
+
+    The parameters named in `without` are left out.
+    """
+    names = [name for name in algorithm.parameterNames() if name not in without]
     if not names:
         return f"{algorithm.name()}: it has no parameters"
     return f"{algorithm.name()}: " + ", ".join(

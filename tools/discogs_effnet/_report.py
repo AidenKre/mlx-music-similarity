@@ -6,10 +6,12 @@ be tested where only MLX is installed. Every piece of text they give ends with a
 """
 
 import math
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
+from pathlib import Path
 from statistics import median
 
 import mlx.core as mx
@@ -124,6 +126,9 @@ _FORM_HEADINGS = (
 # What comes between the source of an audio file and its form, in the name of the file.
 _FORM_DIVIDER = "__"
 
+# The recording the audio files that test the end of a track are forms of.
+_END_OF_TRACK = "end-of-track"
+
 # How many of the files nearest to a file are looked at together, in their order.
 _FIRST_FEW = 3
 
@@ -186,6 +191,9 @@ class Header:
         python: The version of Python the script ran on.
         versions: The version of each library that took part, under the name to print for
             it. They are printed in the order they are given in.
+        package_commit: The commit of the repository the package was imported from, and
+            whether it had changes not committed, as `describe_commit` gives them. The
+            version of the package says neither, since it changes only at a release.
         method_name: The name of the analysis method that was verified.
         method_version: The version of that method.
         ffmpeg: The version of the ffmpeg program on the system path, or `None` when there
@@ -196,6 +204,7 @@ class Header:
     made_at: datetime
     python: str
     versions: Mapping[str, str]
+    package_commit: str
     method_name: str
     method_version: int
     ffmpeg: str | None
@@ -221,6 +230,21 @@ class InputFile:
     sample_rate: int
     channels: int
     duration: float
+
+
+@dataclass(frozen=True)
+class EndOfTrack:
+    """An audio file of a length chosen to test how the end of a track is cut into patches.
+
+    Attributes:
+        name: The name to give the file.
+        sample_rate: How many samples a second the file holds.
+        samples: How many samples the file holds, at its own rate.
+    """
+
+    name: str
+    sample_rate: int
+    samples: int
 
 
 class Verdict(Enum):
@@ -454,9 +478,11 @@ class ErrorGroup:
         name: What the files have in common, such as "codec mp3".
         files: How many files are in the group, with or without an error.
         typical: The median of the errors of the files that have one: the middle one, or
-            halfway between the middle two. `None` when no file has an error.
-        worst: The largest of those errors, or `None` in the same case.
-        worst_file: The name of the file with the largest error, or `None` in the same case.
+            halfway between the middle two. `None` when no file has an error, and not a
+            number when the error of a file is not a number.
+        worst: The largest of those errors, or `None` or not a number in the same cases.
+        worst_file: The name of the file with the largest error, or of the first whose
+            error is not a number. `None` when no file has an error.
     """
 
     name: str
@@ -568,11 +594,7 @@ def relative_error(values: mx.array, reference: mx.array) -> RelativeError:
     Raises:
         ValueError: If the two arrays have different shapes, or if they have no values.
     """
-    if values.shape != reference.shape:
-        raise ValueError(
-            f"arrays of different shapes cannot be compared: the values have shape "
-            f"{values.shape} and the reference has shape {reference.shape}"
-        )
+    _refuse_different_shapes(values, reference)
     if reference.size == 0:
         raise ValueError(
             f"arrays with no values cannot be compared: both have shape {values.shape}"
@@ -756,6 +778,132 @@ def source_of(name: str) -> str:
     return name.split(_FORM_DIVIDER, 1)[0]
 
 
+def repeated(names: Sequence[str]) -> list[str]:
+    """Give the names that more than one of some files has.
+
+    The report tells the audio files apart by their names, and a check that is judged by
+    the worst of its files keeps one number under each name. Two files of one name would
+    share that number, the later one's taking the place of the earlier one's, so the script
+    has to know of such names before it starts.
+
+    Args:
+        names: The name of each file.
+
+    Returns:
+        Every name that is given more than once, once, in the order the names were first
+        given in.
+    """
+    return [name for name, count in Counter(names).items() if count > 1]
+
+
+def same_name_problems(paths: Sequence[Path]) -> list[str]:
+    """Say what is wrong with the audio files given, as far as their names go.
+
+    The script turns away files that share a name, whatever folders they are in, since the
+    report could not tell them apart. A path given twice is two files of one name.
+
+    Args:
+        paths: The path of each audio file, as it was given.
+
+    Returns:
+        A line, without a newline, for each name that `repeated` finds among the names of
+        the files, in its order. The line gives the name and every path that ends in it,
+        in the order the paths were given in. No line when the files are named apart.
+    """
+    problems = []
+    for name in repeated([path.name for path in paths]):
+        alike = ", ".join(str(path) for path in paths if path.name == name)
+        problems.append(
+            f"more than one audio file is named {name} ({alike}): the report tells the "
+            "files apart by their names, so each needs a name of its own"
+        )
+    return problems
+
+
+def frames_of(samples: int, *, hop: int) -> int:
+    """Give how many frames the port makes of some samples: their number over `hop`, rounded up.
+
+    This is the port's rule. Frame k is centred on sample k * hop, so there is a frame for
+    every sample that is a whole number of hops into the track.
+    """
+    return -(-samples // hop)
+
+
+def patches_of(frames: int, *, size: int, step: int) -> int:
+    """Give how many patches of `size` frames, starting `step` apart, the port cuts of `frames`.
+
+    This is the port's rule. Only whole patches are cut, so up to `step` - 1 frames at the
+    end are in no patch, and fewer than `size` frames make none.
+    """
+    return max(0, 1 + (frames - size) // step)
+
+
+def end_of_track_files(
+    *, sample_rate: int, other_rate: int, hop: int, size: int, step: int, patches: int
+) -> list[EndOfTrack]:
+    """Give the lengths of three audio files that test how the end of a track is cut.
+
+    A track seldom ends where a patch does: the frames after the last whole patch are in
+    none. On a file with many such frames, a port that makes a frame too few or too many
+    at the end cuts as many patches as the reference, and no check can tell. These files
+    leave no such room. Each of them makes `patches` patches under the port's rules, as
+    `frames_of` and `patches_of` give them, and one more or one less with one sample more
+    or less:
+
+    - The first holds the fewest samples that make the frames of `patches` patches, with
+      no frame to spare. One sample fewer makes a frame fewer, and that a patch fewer.
+    - The second holds the most samples that make `step` - 1 frames more. One sample more
+      makes the frame that completes another patch.
+    - The third is at `other_rate`, so the port and the reference resample it. Its length
+      at `sample_rate` is not a whole number of samples, and lies just above the most
+      samples that make a frame fewer than the first file has. So rounded down it makes a
+      patch fewer than rounded up, and how the length is rounded decides the count.
+
+    The three are named as forms of one recording, so that a check that looks for the
+    nearest other recording of a file passes over the other two.
+
+    Args:
+        sample_rate: The rate the port and the reference work at, in samples a second.
+        other_rate: The rate of the third file.
+        hop: The number of samples from the start of one frame to the next.
+        size: The number of frames in a patch.
+        step: The number of frames from the start of one patch to the next.
+        patches: How many patches each file makes, which is at least 1.
+
+    Raises:
+        ValueError: If the length of no file at `other_rate` is both above the most samples
+            that make a frame fewer and short of a whole sample more, which is when
+            `other_rate` is `sample_rate`, for one.
+    """
+    frames = size + step * (patches - 1)
+    # The most samples at the rate of the port that make a frame fewer than `frames`.
+    fewer = hop * (frames - 1)
+    # The fewest samples at the other rate whose length at the rate of the port is above it.
+    resampled = fewer * other_rate // sample_rate + 1
+    if resampled * sample_rate % other_rate == 0:
+        raise ValueError(
+            f"no audio at {other_rate} samples a second resamples to between {fewer} and "
+            f"{fewer + 1} samples at {sample_rate} samples a second"
+        )
+    return [
+        EndOfTrack(
+            name=f"{_END_OF_TRACK}{_FORM_DIVIDER}{sample_rate}_no_spare_frame.flac",
+            sample_rate=sample_rate,
+            samples=fewer + 1,
+        ),
+        EndOfTrack(
+            name=f"{_END_OF_TRACK}{_FORM_DIVIDER}{sample_rate}_{step - 1}_spare_frames.flac",
+            sample_rate=sample_rate,
+            samples=hop * (frames + step - 1),
+        ),
+        EndOfTrack(
+            name=f"{_END_OF_TRACK}{_FORM_DIVIDER}{other_rate}_resampled.flac",
+            sample_rate=other_rate,
+            samples=resampled,
+        ),
+    ]
+
+
 def nearest_first(distances: Sequence[float], among: Sequence[int]) -> list[int]:
     """Put places in order of their distances, the nearest first.
 
@@ -828,6 +976,51 @@ def worst_of(numbers: Mapping[str, float | None]) -> tuple[float | None, str]:
         return None, "there is none"
     worst = max(known, key=known.__getitem__)
     return known[worst], worst
+
+
+def worst_file_error(files: Sequence[SampleComparison]) -> tuple[float | None, str]:
+    """Give the largest Euclidean error of the samples of a file, for the decoding to be judged by.
+
+    A check judged by the worst file must not pass because a file has no error. So a file
+    compared in no sample, or whose error is undefined or not a number, leaves the largest
+    error undefined, as `worst_of` does.
+
+    Args:
+        files: The comparisons of the samples of the files against one way of loading them.
+
+    Returns:
+        What `worst_of` gives for the Euclidean errors of the files, by their names.
+    """
+    return worst_of(
+        {file.name: None if file.error is None else file.error.euclidean for file in files}
+    )
+
+
+def spectrogram_key(
+    error: float | None, unlike: Sequence[str], *, quantity: str
+) -> tuple[float | None, str]:
+    """Give the number the spectrogram check is judged by, and what to say it measures.
+
+    The error is that of a spectrogram the script makes with the method's constants, since
+    the method hands out only patches. It speaks for the method as long as the patches the
+    method makes of each file have the values of that spectrogram. Where those of any file
+    have not, the error is that of a spectrogram the method does not use, and the check
+    must not pass by it however small it is.
+
+    Args:
+        error: The error measured, or `None` when it is undefined.
+        unlike: The names of the files whose patches from the method have not the values
+            of the spectrogram compared, in the order of the files.
+        quantity: What the error measures, in words.
+
+    Returns:
+        The error and the quantity as they were given, when no file is named. Otherwise
+        `None`, for the check to fail by, and the quantity followed by the first of the
+        files named.
+    """
+    if not unlike:
+        return error, quantity
+    return None, f"{quantity} ({unlike[0]}: not the spectrogram of the method's patches)"
 
 
 def report_passes(checks: Sequence[Check]) -> bool:
@@ -952,8 +1145,9 @@ def detect_offset(
     Returns:
         The offset, or `None` when there is none to find: when the shorter signal has not
         the samples for a stretch as long as there are shifts to try, with `max_shift`
-        samples on either side, or when the stretch, or all that it is laid against, is
-        silent, which is to say all zeros.
+        samples on either side, when the stretch, or all that it is laid against, is
+        silent, which is to say all zeros, or when one of the two holds a sample that is
+        not a number or is infinite, which leaves no shift that fits better than another.
 
     Raises:
         ValueError: If one of the arrays is not one-dimensional, if `max_shift` is below
@@ -983,6 +1177,10 @@ def detect_offset(
     laid_peak, under_peak = to_float(mx.max(mx.abs(laid))), to_float(mx.max(mx.abs(under)))
     if laid_peak == 0.0 or under_peak == 0.0:
         return None
+    # A sample that is not a number shows in the largest value, as an infinite one does,
+    # and nothing can be fitted to samples that hold one.
+    if not (math.isfinite(laid_peak) and math.isfinite(under_peak)):
+        return None
     # Each is brought to a largest value of 1 before anything is squared, which keeps the
     # squares of very small and very large samples within float32.
     laid, under = laid / laid_peak, under / under_peak
@@ -998,6 +1196,9 @@ def detect_offset(
     )
     by_shift = dict(zip(range(-max_shift, max_shift + 1), to_list(marks, float), strict=True))
     best = max(by_shift.values())
+    # Without a mark that is a number, no shift fits, and none must be given as if it did.
+    if not math.isfinite(best):
+        return None
     fitting = [shift for shift, mark in by_shift.items() if mark >= best - _EQUAL_FIT]
     return min(fitting, key=lambda shift: (abs(shift), shift < 0))
 
@@ -1085,6 +1286,12 @@ def group_errors(name: str, errors: Mapping[str, float | None]) -> ErrorGroup:
     The typical error is the median, which one file that is far from the others does not
     move. Among files with the same largest error, the first one given is the worst.
 
+    An error that is not a number is not left out as a missing one is: it makes the typical
+    error and the worst one not numbers either, wherever it stands among the others, and
+    the first file with such an error is the worst. A check judged by either then fails,
+    where the middle and the largest of the errors, taken as they come, would pass over
+    such a one or not, going by its place.
+
     Args:
         name: What the files have in common.
         errors: The error of each file of the group, by the name of the file. A file whose
@@ -1093,11 +1300,12 @@ def group_errors(name: str, errors: Mapping[str, float | None]) -> ErrorGroup:
     known = {file: error for file, error in errors.items() if error is not None}
     if not known:
         return ErrorGroup(name=name, files=len(errors), typical=None, worst=None, worst_file=None)
-    worst_file = max(known, key=known.__getitem__)
+    not_numbers = [file for file, error in known.items() if math.isnan(error)]
+    worst_file = not_numbers[0] if not_numbers else max(known, key=known.__getitem__)
     return ErrorGroup(
         name=name,
         files=len(errors),
-        typical=median(known.values()),
+        typical=math.nan if not_numbers else median(known.values()),
         worst=known[worst_file],
         worst_file=worst_file,
     )
@@ -1164,6 +1372,26 @@ def closest_array(array: mx.array, candidates: Mapping[str, mx.array]) -> Closes
     return Closest(name=name, largest_difference=differences[name])
 
 
+def describe_commit(head: str | None, status: str | None) -> str:
+    """Say which commit a repository is at, and whether it has changes not committed.
+
+    Args:
+        head: What `git rev-parse HEAD` printed in the repository, or `None` when git could
+            not say, as when it is not installed or the folder is in no repository.
+        status: What `git status --porcelain` printed there, or `None` when git could not
+            say. It prints a line for each file changed, added or not tracked, and nothing
+            when there is none.
+
+    Returns:
+        The commit, followed by "as committed" or by "with changes not committed". The word
+        "unknown" when either of the two is `None`.
+    """
+    if head is None or status is None:
+        return "unknown"
+    state = "with changes not committed" if status.strip() else "as committed"
+    return f"{head.strip()}, {state}"
+
+
 def format_number(number: float | int | None) -> str:
     """Give a key number as the report prints it.
 
@@ -1184,6 +1412,7 @@ def format_header(header: Header) -> str:
             ("made at", header.made_at.isoformat(sep=" ", timespec="seconds")),
             ("Python", header.python),
             *header.versions.items(),
+            ("package commit", header.package_commit),
             ("method", f"{header.method_name}, version {header.method_version}"),
             ("ffmpeg", "none found on the path" if header.ffmpeg is None else header.ffmpeg),
             *((file.role, f"{file.name}, SHA-256 {file.sha256}") for file in header.files),
@@ -1255,9 +1484,7 @@ def format_spectrograms(files: Sequence[SpectrogramComparison]) -> str:
                     str(file.port_frames),
                     str(min(file.reference_frames, file.port_frames)),
                     *_error_cells(file.error),
-                    _NOT_COMPARED
-                    if file.largest_difference is None
-                    else format_number(file.largest_difference),
+                    _number_cell(file.largest_difference),
                 )
                 for file in files
             ),
@@ -1313,7 +1540,7 @@ def format_samples(files: Sequence[SampleComparison]) -> str:
                     if file.largest_difference_at is None
                     else f"{file.largest_difference_at:.3f} s",
                     *(
-                        _NONE if peak is None else format_number(peak)
+                        _number_cell(peak, missing=_NONE)
                         for peak in (file.reference_peak, file.port_peak)
                     ),
                     _compared_cell(file, file.correlation_shortfall),
@@ -1338,10 +1565,7 @@ def format_groups(groups: Sequence[ErrorGroup]) -> str:
                 (
                     group.name,
                     str(group.files),
-                    *(
-                        _NOT_COMPARED if error is None else format_number(error)
-                        for error in (group.typical, group.worst)
-                    ),
+                    *map(_number_cell, (group.typical, group.worst)),
                     _NOT_COMPARED if group.worst_file is None else group.worst_file,
                 )
                 for group in groups
@@ -1369,14 +1593,10 @@ def format_vectors(files: Sequence[VectorComparison]) -> str:
                     str(file.reference_patches),
                     str(file.port_patches),
                     format_number(file.distance),
-                    _NOT_COMPARED
-                    if file.same_samples_distance is None
-                    else format_number(file.same_samples_distance),
+                    _number_cell(file.same_samples_distance),
                     *_error_cells(file.error),
                     _NONE if file.nearest is None else file.nearest,
-                    _NONE
-                    if file.nearest_distance is None
-                    else format_number(file.nearest_distance),
+                    _number_cell(file.nearest_distance, missing=_NONE),
                     format_number(file.ratio),
                 )
                 for file in files
@@ -1558,6 +1778,11 @@ def _correlation_shortfall(values: mx.array, reference: mx.array) -> float | Non
 def _peak(samples: mx.array) -> float | None:
     """Give the largest value of a signal, without its sign, or `None` when it has no samples."""
     return to_float(mx.max(mx.abs(samples))) if samples.size else None
+
+
+def _number_cell(number: float | None, *, missing: str = _NOT_COMPARED) -> str:
+    """Give a number as its cell of a table, or `missing` where there is no number to give."""
+    return missing if number is None else format_number(number)
 
 
 def _compared_cell(file: SampleComparison, number: float | None) -> str:

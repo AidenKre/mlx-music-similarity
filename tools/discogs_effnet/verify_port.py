@@ -1,15 +1,25 @@
 """Compare the MLX port of Discogs-EffNet with the programs it was ported from.
 
-This is run by hand, in an environment that has the `verify` dependency group as well as
-the package:
+This is run by hand, from the root of the repository, in an environment that has the
+`verify` dependency group as well as the package:
 
-    uv run --group verify python tools/discogs_effnet/verify_port.py \
+    UV_PROJECT_ENVIRONMENT=.venv-tools uv run --python 3.14 --group verify \
+        python tools/discogs_effnet/verify_port.py \
         --weights WEIGHTS.safetensors --onnx MODEL.onnx --original MODEL.pb AUDIO [AUDIO ...]
+
+Essentia's wheels are for Python 3.14 only, and the package is developed on Python 3.12, so
+the script has an environment of its own, `.venv-tools`, which uv makes the first time and
+which leaves the `.venv` used for development as it is.
 
 It prints a report and saves a copy of it as a text file, in the folder given with
 `--output` or else in a new temporary folder. The report says what it was made with and
 which audio files it used, and then what each check found. The audio is only read: none of
 it goes into the report.
+
+To the audio files given, the script adds three of its own, which it makes with ffmpeg in
+the same folder before it starts: a few seconds of pink noise each, of lengths chosen so
+that one frame more or less at the end of the track changes how many patches the port
+cuts. Their names start with `end-of-track__`, and the report lists them with the others.
 
 Most checks are judged: the key number of each may be at most a limit, which is set in this
 file, and the summary of the report says of every line whether it passes. The exit status
@@ -20,6 +30,8 @@ as usual.
 Audio files whose names are the same up to a double underscore, such as `jazz__mono.flac`
 and `jazz__stereo.mp3`, are taken to be forms of one recording. Where a check looks for
 the nearest other recording of a file, it passes over the other forms of the same one.
+The report tells the files apart by their names without their folders, so two audio files
+of one name are turned away like a file that cannot be used, with exit status 1.
 """
 
 import argparse
@@ -60,6 +72,8 @@ from _report import (
     compare_rankings,
     compare_samples,
     cosine_distances,
+    describe_commit,
+    end_of_track_files,
     format_bands,
     format_forms,
     format_groups,
@@ -77,14 +91,18 @@ from _report import (
     pairwise_cosine_distances,
     relative_error,
     report_passes,
+    same_name_problems,
     shared_frames,
     source_of,
+    spectrogram_key,
     statistics,
+    worst_file_error,
     worst_of,
     worst_place,
 )
 from onnx import numpy_helper
 
+import mlx_music_similarity
 from mlx_music_similarity._files import check_file
 from mlx_music_similarity._mlx import flattened_parameters, load_safetensors, to_float, to_list
 from mlx_music_similarity.assets._cache import _OVERRIDE, method_folder
@@ -98,6 +116,7 @@ from mlx_music_similarity.methods.discogs_effnet._method import (
     _HOP,
     _PATCH_FRAMES,
     _PATCH_STEP,
+    _SAMPLE_RATE,
 )
 from mlx_music_similarity.methods.discogs_effnet._weights import FILE_NAME, load_network
 from mlx_music_similarity.nn._efficientnet import EfficientNetB0
@@ -107,6 +126,23 @@ from mlx_music_similarity.pipeline._runner import Decoder, analyze_tracks
 
 # The name of the saved copy of the report, in the output folder.
 _REPORT_NAME = "verification-report.txt"
+
+# The audio files the script makes and adds to those it is given, to test how the end of a
+# track is cut into patches. The lengths are worked out from the port's own numbers, as the
+# function that gives them explains. Four patches make files of some 5 to 6 seconds, and
+# 44.1 kHz is the rate of the audio of a CD. The audio is pink noise, which ffmpeg makes the
+# same on every run from the seed. Unlike a steady tone it fits a copy of itself at one
+# shift only, so its offset is sure, and less of it lies in the high frequencies, where two
+# resamplers differ most, than of white noise. Its peaks stay below full scale.
+_END_OF_TRACK = end_of_track_files(
+    sample_rate=_SAMPLE_RATE,
+    other_rate=44100,
+    hop=_HOP,
+    size=_PATCH_FRAMES,
+    step=_PATCH_STEP,
+    patches=4,
+)
+_END_OF_TRACK_SOURCE = "anoisesrc=sample_rate={rate}:color=pink:seed=1:amplitude=0.25"
 
 # The exit status of the script when a file or the folder named in its arguments cannot be
 # used, and when the report was made and a judged check fails. They differ from each other
@@ -138,10 +174,24 @@ _WHOLE_LIMIT = 1e-04
 # times over it.
 _SPECTROGRAM_LIMIT = 3e-05
 
+# The largest Euclidean error of the samples of a single file against the reference's loader
+# as it is. Measured: 1.5e-01, on white noise, which is where two different resamplers are
+# furthest apart. The worst of the music was 2.8e-02, and a sine sweep 5.9e-02. A mixdown
+# that raised the level by 3 dB, which the port had at one time, put a file of two channels
+# at 0.41. The limit lies between the two: above what the resamplers leave on any audio, and
+# below that error on one file. A level that is off by a factor and in nothing else gives the
+# samples an error of the factor less 1, without its sign. So this limit catches a level from
+# about 1.9 dB too high or 2.5 dB too low on any one file: 3 dB too high gives 0.41 and 3 dB
+# too low 0.29. It is 1.7 times the error of white noise.
+_FILE_LIMIT = 0.25
+
 # The largest typical Euclidean error of a group of files against the reference's loader as
 # it is. Measured: 1.7e-02, which is what two different resamplers leave between them on
-# music. A mixdown that raised the level, which the port had at one time, put every file of
-# two channels at 0.41: a defect of that kind is what this limit is there to catch.
+# music. A group's typical error is its median, so this limit catches an error that is on
+# more than half of the files of a group, as a step of the port that is wrong for a kind of
+# file would be: for a level, from about 0.8 dB too high or 0.9 dB too low. An error on fewer
+# of the files of every group passes it, and only the limit of a single file, above, is left
+# to catch it.
 _GROUPS_LIMIT = 0.1
 
 # Files the port has out of step with the reference's loader as it is, or at another
@@ -149,17 +199,24 @@ _GROUPS_LIMIT = 0.1
 _OFFSET_LIMIT = 0
 
 # The largest 1 - cosine between the port's vector of the reference's samples and the
-# reference's vector. Measured: 4.9e-10. Everything of the port but its decoding is in this
-# number, and nothing of another program's resampler, so it is the strictest statement the
-# report makes. The limit leaves a margin of some 20 times.
+# reference's vector. Measured: 4.9e-10. The preparation, the network and the combining rule
+# of the method are in this number, and nothing of another program's resampler, so it is the
+# strictest statement the report makes. Two things of the port are not in it: its decoding,
+# and the package's run over many tracks, which batches the patches of the files and gives
+# each file its vector. The script calls the steps of the method itself to make this vector.
+# The limit leaves a margin of some 20 times.
 _SAME_SAMPLES_LIMIT = 1e-08
 
 # The largest 1 - cosine between the port's vector of a file and the reference's, each made
-# from the file by its own means. Measured: 1.7e-02. This is a bound on gross errors and no
+# from the file by its own means. Measured: 1.7e-02 on the recordings, and 2.3e-02 on the
+# pink noise made at 44.1 kHz for the end of a track. This is a bound on gross errors and no
 # more: the reference's own vectors from the two settings of its loader were 3.8e-02 apart
 # on a typical file and 6.2e-02 at worst, so the limit is set at how far the reference is
-# from itself. An error of 3 dB in the level of the samples would mostly pass under it. It
-# is the limit of the groups, above, that catches an error of that kind.
+# from itself. An error of 3 dB in the level of the samples would mostly pass under it. The
+# limits of the decoding, above, catch errors of the level instead: the limit of a single
+# file a level from about 2.3 dB too high or 3.1 dB too low on any one file, and the limit
+# of the groups one from about 0.8 dB too high or 0.9 dB too low on more than half of the
+# files of a group.
 _DISTANCE_LIMIT = 5e-02
 
 # Files the two versions cut into different numbers of patches, or that only one of them
@@ -186,22 +243,26 @@ _BATCHES_LIMIT = 1e-05
 # then gives it other bits, some 9e-07 apart. The section of the check says more.
 _DETERMINISM_LIMIT = 1e-05
 
-# Three lines of the summary have no limit and are not judged. The largest error of the
-# samples of a single file, measured at 1.5e-01, is between two different resamplers, and
-# white noise is its worst case. The largest ratio of the port's distance from the
-# reference to the distance of the nearest other recording, measured at 2.9e-02, depends on
-# which recordings are given. The files with another file nearest, measured at 3 of 22, were
-# three forms of one recording that the reference has within 5e-10 of each other.
+# Two lines of the summary have no limit and are not judged. The largest ratio of the port's
+# distance from the reference to the distance of the nearest other recording, measured at
+# 2.9e-02, depends on which recordings are given. The files with another file nearest,
+# measured at 3 of 22, were three forms of one recording that the reference has within
+# 5e-10 of each other.
 
 # What the report says about its limits, before the lines of its summary.
 _LIMITS = (
     "Each line is a check, with its key number. A line with a limit is judged: it passes\n"
     "when the number is at most the limit, and fails when it is above it or undefined. The\n"
-    "limits are set with a margin over what was measured on one machine, at a level that a\n"
-    "real defect of the port would exceed by far. So they tell a port that is wrong from one\n"
-    "that is right, and are not the accuracy of the port, which the numbers themselves give.\n"
-    "A line that is not judged is a measurement kept for the reader: it depends on which\n"
-    "files are given, or it compares the resamplers of two different programs.\n"
+    "limits are set with a margin over what was measured on one machine. They are there to\n"
+    "tell a port that is wrong from one that is right, and are not the accuracy of the port,\n"
+    "which the numbers themselves give. A limit catches only a defect in what its line\n"
+    "measures, and one part of the package is in no line with a tight limit: its run over\n"
+    "many tracks, the pipeline, which batches the patches of the files and gives each file\n"
+    "its vector. No judged line holds the vectors of that run closely to anything but a\n"
+    "second run of the same. They are set beside the method's own in the section on batch\n"
+    "independence, in lines that are printed and not judged. So a small error of that run\n"
+    "can pass every judged line. A line that is not judged is a measurement kept for the\n"
+    "reader, which depends on which files are given.\n"
 )
 
 # The libraries whose versions the report gives: the name to print for each, and the name
@@ -301,6 +362,8 @@ _SPECTROGRAM = (
     "file, before the method cuts it into patches. The method does not hand it out. So for\n"
     "each file the method takes, this spectrogram is cut into patches of the method's size\n"
     "and step, and it is checked that they have the values of the patches the method makes.\n"
+    "Where they have not, for any file, the spectrogram compared here is not the method's,\n"
+    "and the check is given no number, so that it fails whatever the errors are.\n"
     "\n"
     "The reference: Essentia, called one frame at a time. Its frame cutter cuts the samples\n"
     "into frames, and is called until it gives a frame with no samples. Its algorithm for\n"
@@ -362,10 +425,12 @@ _DECODING = (
     "Each audio file is turned into mono samples twice, by the port and by the reference,\n"
     "and the two are compared sample by sample. The two decode and resample with different\n"
     "programs, so they are not expected to agree to rounding. This section measures how far\n"
-    "apart they are and what the distance depends on. Its line of the summary, the largest\n"
-    "error of a single file, is not judged: how far apart two resamplers are depends on the\n"
-    "audio, and is largest for noise. What is judged is in the two sections after this: the\n"
-    "typical error of each group of files, and the offsets and the lengths.\n"
+    "apart they are and what the distance depends on. Its line of the summary judges the\n"
+    "largest error of a single file against the reference. How far apart two resamplers are\n"
+    "depends on the audio, and is largest for noise, so the limit lies well above what noise\n"
+    "gives: it catches a gross error, such as a level 3 dB too high, on any one file. Finer\n"
+    "errors are judged in the two sections after this: the typical error of each group of\n"
+    "files, and the offsets and the lengths.\n"
     "\n"
     "The port: the package's own decoding, given the description of the audio that the\n"
     "method holds. It runs the ffmpeg program once for a file, which decodes the file, mixes\n"
@@ -413,7 +478,9 @@ _DECODING = (
     "depend on: the codec for the decoding, the sample rate of the file for the resampling,\n"
     "and the number of channels for the mixing into one. Every file is in one group of each\n"
     "kind. The typical error of a group is the median of the Euclidean errors of its files,\n"
-    "and the worst is the largest of them.\n"
+    "and the worst is the largest of them. The files the script makes are in no group: they\n"
+    "are there for their lengths, and three files of one codec and one channel would move the\n"
+    "typical error of the groups of the files given.\n"
 )
 
 # What the check of the groups says first.
@@ -426,7 +493,10 @@ _GROUPS = (
     "The error of one file says more about its audio than about the port. A step of the port\n"
     "that is wrong for a kind of file moves every file of that kind, and with them the\n"
     "typical error of their group. A mixdown that raised the level, which the port had at\n"
-    "one time, put every file of two channels at an error of 0.41.\n"
+    "one time, put every file of two channels at an error of 0.41. Since the typical error\n"
+    "is a median, this check catches an error that is on more than half of the files of a\n"
+    "group. An error on fewer of them is left to the limit of a single file, in the section\n"
+    "before this.\n"
 )
 
 # What the check of the offsets says first.
@@ -439,7 +509,9 @@ _OFFSETS = (
     "another length: the files that, against the reference, have an offset other than 0, no\n"
     "offset found, or another number of samples than the reference. No offset is found for\n"
     "a file that is silent or too short for a stretch to be slid over, so such a file among\n"
-    "the files given fails this check.\n"
+    "the files given fails this check. One file the script makes has a length at 16 kHz\n"
+    "that is not a whole number of samples, so this count shows whether the port rounds it\n"
+    f"as the reference does: {_END_OF_TRACK[2].name}.\n"
     "\n"
     "The other way of loading is listed and not counted. What it shows lies between the two\n"
     "settings of the reference's own loader, and is not the port's. When the limit was set,\n"
@@ -574,11 +646,15 @@ _VECTORS = (
 
 # What the check of the vectors from the same samples says first.
 _SAME_SAMPLES = (
-    "This is the strictest statement the report makes about the port, and it leaves out\n"
-    "nothing but the decoding. For each file the reference made a vector of, the port's\n"
-    "preparation, network and rule are given the very samples the reference's loader gave,\n"
-    "and the vector they make is set against the reference's. The distance is 1 less the\n"
-    "cosine between the two. These are the distances under 'same samples' in the first\n"
+    "This is the strictest statement the report makes about the port. It leaves out two\n"
+    "things. One is the decoding. The other is the package's run over many tracks, the\n"
+    "pipeline, which batches the patches of the files and gives each file its vector: here\n"
+    "the script calls the steps of the method itself, one file at a time. The vectors of\n"
+    "that run are set beside the method's own in the section on batch independence, in lines\n"
+    "that are printed and not judged. For each file the reference made a vector of, the\n"
+    "port's preparation, network and rule are given the very samples the reference's loader\n"
+    "gave, and the vector they make is set against the reference's. The distance is 1 less\n"
+    "the cosine between the two. These are the distances under 'same samples' in the first\n"
     "table of the section before this. A file of whose samples the port made no vector has\n"
     "no distance, and the check then fails.\n"
 )
@@ -591,6 +667,16 @@ _PATCHES = (
     "the method made of the samples the port decoded. Counted are the files with different\n"
     "numbers under the two, and the files that only one of the two made a vector of. A file\n"
     "that neither made a vector of is not counted.\n"
+    "\n"
+    "A track seldom ends where a patch does, and the frames after its last patch are in none.\n"
+    "On most files a port that made a frame too few or too many at the end would cut as many\n"
+    "patches as the reference. So the script makes three files of its own where it would\n"
+    "not, whose names start with 'end-of-track__'. Two are at 16 kHz: one has no frame to\n"
+    "spare after its last patch, so a frame fewer makes a patch fewer, and the other has all\n"
+    "but one of the frames of another patch, so a frame more makes a patch more. The third is\n"
+    "at 44.1 kHz, and its length at 16 kHz is not a whole number of samples. It lies between\n"
+    "two whole numbers that make different numbers of patches, so how a version rounds it\n"
+    "decides the count.\n"
 )
 
 # What the check of the distances says first.
@@ -606,8 +692,12 @@ _DISTANCE = (
     "limit: when it was set they were 3.8e-02 apart on a typical file and 6.2e-02 at worst,\n"
     "and what they are on the files given here is below, under the two ways of loading. So\n"
     "the limit is set at how far the reference is from itself, and not at how near the port\n"
-    "comes. An error of 3 dB in the level of the samples would mostly pass under it. It is\n"
-    "the check of the decoding by group that catches an error of that kind.\n"
+    "comes. An error of 3 dB in the level of the samples would mostly pass under it. The\n"
+    "checks of the decoding catch errors of the level instead. A level that is off by a\n"
+    "factor gives the samples an error of the factor less 1, without its sign. The limit of\n"
+    "a single file catches a level from about 2.3 dB too high or 3.1 dB too low on any one\n"
+    "file, and the limit of the groups one from about 0.8 dB too high or 0.9 dB too low on\n"
+    "more than half of the files of a group.\n"
 )
 
 # What it says before the distances are split by where they come from.
@@ -880,11 +970,16 @@ def main(arguments: Sequence[str] | None = None) -> int:
             print(problem, file=sys.stderr)
         return _EXIT_UNUSABLE
 
+    # Before the script writes any file, which could be in the repository of the package.
+    package_commit = _package_commit()
+    folder = _output_folder(options.output)
+    audio = [*options.audio, *_make_end_of_track(folder)]
     method = DiscogsEffnet()
     header = Header(
         made_at=datetime.now().astimezone(),
         python=platform.python_version(),
         versions={name: version(installed) for name, installed in _LIBRARIES.items()},
+        package_commit=package_commit,
         method_name=method.name,
         method_version=method.version,
         ffmpeg=_ffmpeg_version(),
@@ -900,18 +995,18 @@ def main(arguments: Sequence[str] | None = None) -> int:
             ),
         ],
     )
-    inputs = [_describe(path) for path in options.audio]
+    inputs = [_describe(path) for path in audio]
     # The report shows the checks in this order.
     checks = [
         _check_conversion(options.onnx, options.weights),
-        *_check_network(options.onnx, options.weights, options.audio, method),
-        _check_spectrogram(options.audio, method),
-        *_check_decoding(options.audio, inputs, method),
-        *_check_vectors(options.original, options.weights, options.audio, inputs, method),
+        *_check_network(options.onnx, options.weights, audio, method),
+        _check_spectrogram(audio, method),
+        *_check_decoding(audio, inputs, method),
+        *_check_vectors(options.original, options.weights, audio, inputs, method),
     ]
 
     report = format_report(header, inputs, checks, about_limits=_LIMITS)
-    saved = _output_folder(options.output) / _REPORT_NAME
+    saved = folder / _REPORT_NAME
     saved.write_text(report, encoding="utf-8")
     sys.stdout.write(report)
     print(f"\nThe report was saved to {saved}")
@@ -953,6 +1048,7 @@ def _problems(options: argparse.Namespace) -> list[str]:
             check_file(path)
         except OSError as error:
             problems.append(str(error))
+    problems += same_name_problems([*options.audio, *(Path(made.name) for made in _END_OF_TRACK)])
     if options.output is not None and options.output.exists() and not options.output.is_dir():
         problems.append(f"{options.output} is not a folder, so the report cannot be saved in it")
     return problems
@@ -966,10 +1062,80 @@ def _output_folder(given: Path | None) -> Path:
     return given
 
 
+def _make_end_of_track(folder: Path) -> list[Path]:
+    """Make the audio files that test the end of a track, in `folder`, and give their paths.
+
+    Each is made by ffmpeg from its generator of noise and cut to its number of samples,
+    and kept as FLAC, which holds that number exactly. A file of that name in the folder is
+    written over. The encoder is told to leave out its version, so that the bytes of a file
+    do not depend on it.
+
+    Raises:
+        RuntimeError: If a file made does not hold the number of samples it was made with.
+    """
+    made = []
+    for file in _END_OF_TRACK:
+        path = folder / file.name
+        source = _END_OF_TRACK_SOURCE.format(rate=file.sample_rate)
+        subprocess.run(
+            [
+                str(find_ffmpeg()),
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                f"{source},atrim=end_sample={file.samples}",
+                "-sample_fmt",
+                "s16",
+                "-c:a",
+                "flac",
+                "-fflags",
+                "+bitexact",
+                "-flags:a",
+                "+bitexact",
+                str(path),
+            ],
+            check=True,
+        )
+        held = len(es.AudioLoader(filename=str(path))()[0])
+        if held != file.samples:
+            raise RuntimeError(f"{path} was made to hold {file.samples} samples, and holds {held}")
+        made.append(path)
+    return made
+
+
 def _sha256(path: Path) -> str:
     """Give the SHA-256 hash of the bytes of a file, as hexadecimal digits."""
     with path.open("rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def _package_commit() -> str:
+    """Say which commit the package was imported from, and whether it had changes not committed.
+
+    Git is asked in the folder of the package. A package whose files git does not track, as
+    one installed from a wheel into a folder of the repository, is from no commit, and the
+    answer is then "unknown", as it is when there is no git or no repository.
+    """
+    folder = Path(mlx_music_similarity.__file__).parent
+
+    def git(*arguments: str) -> str | None:
+        """Give what git printed for these arguments, or `None` when it could not say."""
+        try:
+            said = subprocess.run(
+                ["git", *arguments], cwd=folder, capture_output=True, text=True, check=True
+            )
+        except (OSError, subprocess.CalledProcessError):
+            return None
+        return said.stdout
+
+    if git("ls-files", "--error-unmatch", "__init__.py") is None:
+        return describe_commit(None, None)
+    return describe_commit(git("rev-parse", "HEAD"), git("status", "--porcelain"))
 
 
 def _ffmpeg_version() -> str | None:
@@ -1426,7 +1592,10 @@ def _check_spectrogram(audio: Sequence[Path], method: DiscogsEffnet) -> Check:
 
     The two are compared over the frames both have, file by file, then over all the files
     at once and band by band. The key number is the Euclidean error over all the files,
-    which is undefined when no file has a frame to compare.
+    which is undefined when no file has a frame to compare. It is undefined as well when
+    the patches the method makes of a file have not the values of the port's spectrogram:
+    the error is then that of a spectrogram the method does not use, and what the number
+    measures names the first such file.
     """
     made = [_spectrograms(path, method) for path in audio]
     files = []
@@ -1452,6 +1621,7 @@ def _check_spectrogram(audio: Sequence[Path], method: DiscogsEffnet) -> Check:
             compared += frames
 
     taken = [file for file in made if file.cut_by_method is not None]
+    unlike = [file.name for file in taken if not file.cut_by_method]
     lines = [
         _SPECTROGRAM,
         "\n",
@@ -1469,7 +1639,7 @@ def _check_spectrogram(audio: Sequence[Path], method: DiscogsEffnet) -> Check:
         f"{len(taken)} the method takes\n",
         _listing(
             "files whose spectrogram of the port has not those values",
-            [file.name for file in taken if not file.cut_by_method],
+            unlike,
         ),
         _listing(
             "files the method turned away, which have no patches to tell by",
@@ -1519,10 +1689,11 @@ def _check_spectrogram(audio: Sequence[Path], method: DiscogsEffnet) -> Check:
         "\n",
         format_bands(compare_bands(ours, theirs)),
     ]
+    number, quantity = spectrogram_key(error.euclidean, unlike, quantity=_SPECTROGRAM_QUANTITY)
     return Check(
         name=_SPECTROGRAM_CHECK,
-        quantity=_SPECTROGRAM_QUANTITY,
-        number=error.euclidean,
+        quantity=quantity,
+        number=number,
         detail="".join(lines),
         limit=_SPECTROGRAM_LIMIT,
     )
@@ -1575,20 +1746,11 @@ def _check_decoding(
     Every file is decoded once by the package and loaded twice by Essentia, as the
     reference and at the fastest resampling the loader has. The port's samples are compared
     with each, after the offset between the two is found and taken out. The result is
-    three checks. The first is not judged: its key number is the largest Euclidean error of
-    a file against the reference. When a file has no error against the reference, because
-    nothing of it was compared or because the error is undefined, there is no saying which
-    file is the worst: the key number is then undefined, and what it measures names the
-    first such file. The second judges the typical error of each group of files, and the
-    third the offsets and the lengths.
+    three checks. The first judges the largest Euclidean error of a file against the
+    reference, as `worst_file_error` gives it. The second judges the typical error of each
+    group of files, and the third the offsets and the lengths.
     """
-    # What each way of loading is called in the report, and the quality it is asked for,
-    # where `None` leaves the quality as the loader has it. The reference comes first.
-    left_alone = _loader(audio[0], None).paramValue(_QUALITY)
-    ways = {
-        f"the reference, MonoLoader with {_QUALITY} left at {left_alone}": None,
-        f"MonoLoader with {_QUALITY} at {_FAST_QUALITY}": _FAST_QUALITY,
-    }
+    ways = _ways(audio)
     compared: dict[str, list[SampleComparison]] = {way: [] for way in ways}
     for path in audio:
         port = decode(path, method.audio)
@@ -1623,22 +1785,32 @@ def _check_decoding(
         lines += ["\n", *_decoding_tables(way, files, inputs)]
 
     reference_way, reference = next(iter(compared.items()))
-    errors = {file.name: None if file.error is None else file.error.euclidean for file in reference}
-    known = {name: error for name, error in errors.items() if error is not None}
-    number: float | None
-    if len(known) == len(errors):
-        worst = max(known, key=known.__getitem__)
-        number = known[worst]
-        quantity = f"{_DECODING_QUANTITY} ({worst})"
-    else:
-        number = None
-        without = next(name for name in errors if name not in known)
-        quantity = f"{_DECODING_QUANTITY} ({without} has none)"
+    number, which = worst_file_error(reference)
     return [
-        Check(name=_DECODING_CHECK, quantity=quantity, number=number, detail="".join(lines)),
+        Check(
+            name=_DECODING_CHECK,
+            quantity=f"{_DECODING_QUANTITY} ({which})",
+            number=number,
+            detail="".join(lines),
+            limit=_FILE_LIMIT,
+        ),
         _check_groups(reference_way, _groups(reference, inputs)),
         _check_offsets(compared),
     ]
+
+
+def _ways(audio: Sequence[Path]) -> dict[str, int | None]:
+    """Give the two ways of loading a file with Essentia's loader, the reference first.
+
+    Each way is the quality of resampling the loader is asked for, under what the report
+    calls the way. `None` leaves the quality as the loader has it, which is the reference:
+    a loader of the first file is asked what that quality is, for the name to say.
+    """
+    left_alone = _loader(audio[0], None).paramValue(_QUALITY)
+    return {
+        f"the reference, MonoLoader with {_QUALITY} left at {left_alone}": None,
+        f"MonoLoader with {_QUALITY} at {_FAST_QUALITY}": _FAST_QUALITY,
+    }
 
 
 def _loader(path: Path, quality: int | None) -> es.MonoLoader:
@@ -1690,25 +1862,32 @@ def _groups(files: Sequence[SampleComparison], inputs: Sequence[InputFile]) -> l
     """Put the files into groups of one codec, one sample rate and one number of channels.
 
     The groups of a kind are in the order in which the files first show them. The error
-    of a file is its Euclidean one, and a file without one is counted in its groups.
+    of a file is its Euclidean one, and a file without one is counted in its groups. The
+    files the script makes are left out.
     """
     kinds: dict[str, Callable[[InputFile], str]] = {
         "codec": lambda file: file.codec,
         "sample rate of the file": lambda file: f"{file.sample_rate} Hz",
         "channels of the file": lambda file: str(file.channels),
     }
-    errors = [None if file.error is None else file.error.euclidean for file in files]
+    made = {file.name for file in _END_OF_TRACK}
+    errors = {
+        described.name: None if file.error is None else file.error.euclidean
+        for described, file in zip(inputs, files, strict=True)
+        if described.name not in made
+    }
+    given = [described for described in inputs if described.name in errors]
     return [
         group_errors(
             f"{kind} {value}",
             {
-                described.name: error
-                for described, error in zip(inputs, errors, strict=True)
+                described.name: errors[described.name]
+                for described in given
                 if of(described) == value
             },
         )
         for kind, of in kinds.items()
-        for value in dict.fromkeys(map(of, inputs))
+        for value in dict.fromkeys(map(of, given))
     ]
 
 
@@ -1797,13 +1976,7 @@ def _check_vectors(
     gives the same vectors.
     """
     names = [path.name for path in audio]
-    left_alone = _loader(audio[0], None).paramValue(_QUALITY)
-    # What each way of loading is called, and the quality it is asked for, as in the check
-    # of the decoding. The reference comes first.
-    ways = {
-        f"the reference, MonoLoader with {_QUALITY} left at {left_alone}": None,
-        f"MonoLoader with {_QUALITY} at {_FAST_QUALITY}": _FAST_QUALITY,
-    }
+    ways = _ways(audio)
     predictor = _predictor(original)
     with _weights_in_place(weights_file, method):
         port = _run_port(audio, method)

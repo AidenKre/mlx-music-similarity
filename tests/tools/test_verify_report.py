@@ -31,6 +31,7 @@ from tools.discogs_effnet._report import (
     Statistics,
     Tie,
     VectorComparison,
+    Verdict,
     align_samples,
     closest_array,
     compare_bands,
@@ -46,6 +47,7 @@ from tools.discogs_effnet._report import (
     format_number,
     format_parts,
     format_report,
+    format_result,
     format_samples,
     format_spectrograms,
     format_summary,
@@ -53,12 +55,15 @@ from tools.discogs_effnet._report import (
     group_errors,
     match_arrays,
     nearest_first,
+    nearest_recording,
     pairwise_cosine_distances,
     rank_correlation,
     relative_error,
+    report_passes,
     shared_frames,
     source_of,
     statistics,
+    worst_of,
     worst_place,
 )
 
@@ -260,6 +265,7 @@ FORM_COMPARISONS = [
     ),
 ]
 
+# A check that is not judged, one that passes and one that fails for want of a number.
 CHECKS = [
     Check(
         name="decoding",
@@ -272,14 +278,24 @@ CHECKS = [
         quantity="arrays left unused",
         number=0,
         detail="what the second check found\n",
+        limit=0,
     ),
     Check(
         name="front end",
         quantity="relative error, Euclidean",
         number=None,
         detail="what the third check found\n",
+        limit=1e-05,
     ),
 ]
+
+# What a report is told to say about its limits, before the lines of its summary.
+ABOUT_LIMITS = "What a limit is,\nin two lines.\n"
+
+
+def judged(number: float | int | None, limit: float | int | None) -> Check:
+    """Give a check with this key number and this limit, or no limit for `None`."""
+    return Check(name="a check", quantity="a quantity", number=number, detail="\n", limit=limit)
 
 
 def cells(text: str) -> list[list[str]]:
@@ -905,6 +921,130 @@ def test_ranking_about_the_only_file_has_nothing_that_differs_and_no_correlation
 def test_rankings_of_different_numbers_of_files_are_refused() -> None:
     with pytest.raises(ValueError, match=r"3.*2"):
         compare_rankings([0.0, 0.1, 0.2], [0.0, 0.1], place=0)
+
+
+# The recording nearest to a file.
+
+
+def test_nearest_recording_is_that_of_the_nearest_file_of_another_recording() -> None:
+    names = ["jazz__mono.flac", "piano__mono.flac", "choir__mono.flac"]
+
+    assert nearest_recording([0.0, 0.5, 0.2], names, place=0) == "choir"
+
+
+def test_other_forms_of_the_recording_of_a_file_are_passed_over_however_near() -> None:
+    names = ["jazz__mono.flac", "jazz__stereo.mp3", "piano__mono.flac", "choir__mono.flac"]
+
+    assert nearest_recording([0.0, 0.001, 0.5, 0.2], names, place=0) == "choir"
+
+
+def test_nearest_recording_is_the_same_whichever_form_of_it_is_nearest() -> None:
+    names = ["jazz__mono.flac", "piano__mono.flac", "piano__stereo.mp3", "choir__mono.flac"]
+
+    assert nearest_recording([0.0, 0.2, 0.3, 0.9], names, place=0) == "piano"
+    assert nearest_recording([0.0, 0.3, 0.2, 0.9], names, place=0) == "piano"
+
+
+def test_file_takes_no_part_in_finding_the_recording_nearest_to_it_whatever_its_number() -> None:
+    names = ["jazz__mono.flac", "piano__mono.flac", "choir__mono.flac"]
+
+    assert nearest_recording([0.5, 7.0, 0.2], names, place=1) == "choir"
+
+
+def test_file_with_no_file_of_another_recording_has_no_nearest_recording() -> None:
+    names = ["jazz__mono.flac", "jazz__stereo.mp3"]
+
+    assert nearest_recording([0.0, 0.1], names, place=0) is None
+
+
+def test_nearest_recording_of_as_many_distances_as_names_only() -> None:
+    with pytest.raises(ValueError, match=r"3.*2"):
+        nearest_recording([0.0, 0.1, 0.2], ["jazz__mono.flac", "piano__mono.flac"], place=0)
+
+
+# The largest of some numbers, for a check to be judged by.
+
+
+def test_worst_of_some_numbers_is_the_largest_with_the_name_it_is_under() -> None:
+    assert worst_of({"a.flac": 1e-03, "b.flac": 3e-03, "c.flac": 2e-03}) == (3e-03, "b.flac")
+
+
+def test_first_name_given_has_the_worst_among_equal_numbers() -> None:
+    assert worst_of({"a.flac": 0.0, "b.flac": 0.0}) == (0.0, "a.flac")
+
+
+def test_missing_number_leaves_no_worst_and_is_named() -> None:
+    worst = worst_of({"a.flac": 1e-03, "b.flac": None, "c.flac": None})
+
+    assert worst == (None, "b.flac has none")
+
+
+@pytest.mark.parametrize("place", [0, 1, 2])
+def test_number_that_is_not_a_number_leaves_no_worst_wherever_it_stands(place: int) -> None:
+    # Taken as it comes, the largest of numbers skips one that is not a number or stops at
+    # it, going by where it stands among them.
+    numbers = [1e-03, 3e-03, 2e-03]
+    numbers[place] = math.nan
+
+    worst = worst_of(dict(zip(["a.flac", "b.flac", "c.flac"], numbers, strict=True)))
+
+    assert worst == (None, f"{'abc'[place]}.flac has none")
+
+
+def test_no_numbers_have_no_worst() -> None:
+    assert worst_of({}) == (None, "there is none")
+
+
+# The verdict of a check.
+
+
+def test_check_without_a_limit_is_not_judged() -> None:
+    assert judged(1.5e-05, None).verdict is Verdict.NOT_JUDGED
+
+
+def test_check_without_a_limit_is_not_judged_for_want_of_a_number_either() -> None:
+    assert judged(None, None).verdict is Verdict.NOT_JUDGED
+
+
+def test_check_whose_number_is_below_its_limit_passes() -> None:
+    assert judged(6e-07, 1e-05).verdict is Verdict.PASSES
+
+
+def test_check_whose_number_is_its_limit_passes() -> None:
+    assert judged(0, 0).verdict is Verdict.PASSES
+
+
+def test_check_whose_number_is_above_its_limit_fails() -> None:
+    assert judged(1, 0).verdict is Verdict.FAILS
+    assert judged(1.1e-05, 1e-05).verdict is Verdict.FAILS
+
+
+def test_judged_check_without_a_number_fails() -> None:
+    assert judged(None, 1e-05).verdict is Verdict.FAILS
+
+
+def test_judged_check_whose_number_is_not_a_number_fails() -> None:
+    assert judged(math.nan, 1e-05).verdict is Verdict.FAILS
+
+
+# Whether a whole report passes.
+
+
+def test_report_passes_when_no_judged_check_fails() -> None:
+    assert report_passes([judged(6e-07, 1e-05), judged(0, 0), judged(1.5e-01, None)]) is True
+
+
+def test_report_does_not_pass_when_one_judged_check_fails() -> None:
+    assert report_passes([judged(6e-07, 1e-05), judged(1, 0), judged(1.5e-01, None)]) is False
+
+
+def test_report_does_not_pass_when_a_judged_check_has_no_number() -> None:
+    assert report_passes([judged(6e-07, 1e-05), judged(None, 0)]) is False
+
+
+def test_report_with_no_judged_check_passes() -> None:
+    assert report_passes([judged(1.5e-01, None), judged(None, None)]) is True
+    assert report_passes([]) is True
 
 
 # The vectors of one file, set against how far the nearest other recording is.
@@ -1858,23 +1998,62 @@ def test_forms_table_starts_each_column_at_the_same_place_in_every_row() -> None
 # The summary.
 
 
-def test_summary_has_a_line_for_each_check_with_its_name_and_its_key_number() -> None:
+def test_summary_has_a_line_for_each_check_with_its_number_its_limit_and_its_verdict() -> None:
     assert format_summary(CHECKS) == (
-        "decoding           relative error, Euclidean  1.500e-05\n"
-        "weight conversion  arrays left unused         0\n"
-        "front end          relative error, Euclidean  undefined\n"
+        "decoding           relative error, Euclidean  1.500e-05  no limit           not judged\n"
+        "weight conversion  arrays left unused         0          at most 0          passes\n"
+        "front end          relative error, Euclidean  undefined  at most 1.000e-05  FAILS\n"
     )
+
+
+def test_summary_starts_each_column_at_the_same_place_in_every_line() -> None:
+    first, second, third = format_summary(CHECKS).splitlines()
+
+    assert first.index("1.500e-05") == second.index("0 ") == third.index("undefined")
+    assert first.index("no limit") == second.index("at most 0") == third.index("at most 1.000")
+    assert first.index("not judged") == second.index("passes") == third.index("FAILS")
+
+
+def test_summary_marks_a_number_above_its_limit_as_failing() -> None:
+    (line,) = cells(format_summary([judged(1.1e-05, 1e-05)]))
+
+    assert line[2:] == ["1.100e-05", "at most 1.000e-05", "FAILS"]
 
 
 def test_summary_says_so_when_no_check_was_recorded() -> None:
     assert format_summary([]) == "no check was recorded\n"
 
 
+# The overall result.
+
+
+def test_result_counts_the_judged_checks_that_pass_and_fail_and_those_not_judged() -> None:
+    checks = [judged(0, 0), judged(6e-07, 1e-05), judged(1.5e-01, None), judged(None, 0)]
+
+    assert format_result(checks) == (
+        "Result: FAILS. Judged lines that pass: 2, that fail: 1. Lines not judged: 1.\n"
+    )
+
+
+def test_result_says_that_the_report_passes_when_no_judged_check_fails() -> None:
+    checks = [judged(0, 0), judged(1.5e-01, None), judged(None, None)]
+
+    assert format_result(checks) == (
+        "Result: passes. Judged lines that pass: 1, that fail: 0. Lines not judged: 2.\n"
+    )
+
+
+def test_result_of_no_checks_has_nothing_to_count() -> None:
+    assert format_result([]) == (
+        "Result: passes. Judged lines that pass: 0, that fail: 0. Lines not judged: 0.\n"
+    )
+
+
 # The whole report.
 
 
 def test_report_starts_with_its_title_over_the_header() -> None:
-    report = format_report(HEADER, INPUTS, CHECKS)
+    report = format_report(HEADER, INPUTS, CHECKS, about_limits=ABOUT_LIMITS)
 
     assert report.startswith(
         "Verification of the Discogs-EffNet port\n"
@@ -1883,19 +2062,31 @@ def test_report_starts_with_its_title_over_the_header() -> None:
 
 
 def test_report_has_the_header_then_the_inputs_then_the_summary() -> None:
-    report = format_report(HEADER, INPUTS, CHECKS)
+    report = format_report(HEADER, INPUTS, CHECKS, about_limits=ABOUT_LIMITS)
 
     header = report.index(format_header(HEADER))
     inputs = report.index("Inputs\n------\n" + format_inputs(INPUTS))
-    summary = report.index("Summary\n-------\n" + format_summary(CHECKS))
+    summary = report.index("Summary\n-------\n")
     assert header < inputs < summary
 
 
+def test_summary_of_the_report_says_what_a_limit_is_before_its_lines() -> None:
+    report = format_report(HEADER, INPUTS, CHECKS, about_limits=ABOUT_LIMITS)
+
+    assert "Summary\n-------\n" + ABOUT_LIMITS + "\n" + format_summary(CHECKS) in report
+
+
+def test_summary_of_the_report_ends_with_the_overall_result() -> None:
+    report = format_report(HEADER, INPUTS, CHECKS, about_limits=ABOUT_LIMITS)
+
+    assert format_summary(CHECKS) + "\n" + format_result(CHECKS) + "\ndecoding\n" in report
+
+
 def test_report_ends_with_the_detail_of_each_check_in_the_order_recorded() -> None:
-    report = format_report(HEADER, INPUTS, CHECKS)
+    report = format_report(HEADER, INPUTS, CHECKS, about_limits=ABOUT_LIMITS)
 
     assert report.endswith(
-        format_summary(CHECKS) + "\n"
+        format_result(CHECKS) + "\n"
         "decoding\n"
         "--------\n"
         "what the first check found\n"
@@ -1903,15 +2094,29 @@ def test_report_ends_with_the_detail_of_each_check_in_the_order_recorded() -> No
         "\n"
         "weight conversion\n"
         "-----------------\n"
+        "The number judged: arrays left unused.\n"
+        "It is 0 and may be at most 0: the check passes.\n"
+        "\n"
         "what the second check found\n"
         "\n"
         "front end\n"
         "---------\n"
+        "The number judged: relative error, Euclidean.\n"
+        "It is undefined and may be at most 1.000e-05: the check FAILS.\n"
+        "\n"
         "what the third check found\n"
     )
 
 
-def test_report_with_no_check_ends_with_its_summary() -> None:
-    report = format_report(HEADER, INPUTS, [])
+def test_section_of_a_check_that_is_not_judged_has_its_detail_and_nothing_before_it() -> None:
+    report = format_report(HEADER, INPUTS, CHECKS[:1], about_limits=ABOUT_LIMITS)
 
-    assert report.endswith("Summary\n-------\nno check was recorded\n")
+    assert report.endswith("decoding\n--------\nwhat the first check found\non two lines\n")
+
+
+def test_report_with_no_check_ends_with_its_summary() -> None:
+    report = format_report(HEADER, INPUTS, [], about_limits=ABOUT_LIMITS)
+
+    assert report.endswith(
+        "Summary\n-------\n" + ABOUT_LIMITS + "\nno check was recorded\n\n" + format_result([])
+    )

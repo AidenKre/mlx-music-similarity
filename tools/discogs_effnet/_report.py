@@ -1,14 +1,15 @@
-"""What the verification script measures a difference with, and how it lays out its report.
+"""What the verification script measures a difference with, and how it judges and lays out.
 
 Nothing here needs the programs the port is compared with. The script gathers the values,
-and these functions turn them into numbers, pairs of arrays and text, so they can be tested
-where only MLX is installed. Every piece of text they give ends with a newline.
+and these functions turn them into numbers, pairs of arrays, verdicts and text, so they can
+be tested where only MLX is installed. Every piece of text they give ends with a newline.
 """
 
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum
 from statistics import median
 
 import mlx.core as mx
@@ -132,6 +133,9 @@ _NOT_COMPARED = "not compared"
 _NOT_FOUND = "not found"
 _NONE = "none"
 
+# What the summary has for the limit of a check that is not judged.
+_NO_LIMIT = "no limit"
+
 # How far below the best correlation the correlation at a shift may be for the shift to
 # count as fitting as well. Rounding in float32 moves a correlation by about a hundredth of
 # this. One sample away from the shift of a copy, the correlation of audio at 16 kHz is
@@ -219,6 +223,17 @@ class InputFile:
     duration: float
 
 
+class Verdict(Enum):
+    """What a report says of a check once its key number is set against its limit.
+
+    The value of each is the word the report prints for it.
+    """
+
+    PASSES = "passes"
+    FAILS = "FAILS"
+    NOT_JUDGED = "not judged"
+
+
 @dataclass(frozen=True)
 class Check:
     """One thing the script checked, as the report shows it.
@@ -230,12 +245,28 @@ class Check:
             whole number for a count and a fraction for anything else, or `None` when it is
             undefined.
         detail: The text of the section of the check, with a newline at its end.
+        limit: The most the key number may be for the check to pass, or `None` for a check
+            that is measured and not judged. A count that has to be zero has a limit of 0.
     """
 
     name: str
     quantity: str
     number: float | int | None
     detail: str
+    limit: float | int | None = None
+
+    @property
+    def verdict(self) -> Verdict:
+        """Whether the check passes, fails, or is not judged for want of a limit.
+
+        A judged check passes when its key number is at most its limit, and in no other
+        case: it fails when the number is undefined, and when it is not a number.
+        """
+        if self.limit is None:
+            return Verdict.NOT_JUDGED
+        if self.number is not None and self.number <= self.limit:
+            return Verdict.PASSES
+        return Verdict.FAILS
 
 
 @dataclass(frozen=True)
@@ -737,6 +768,71 @@ def nearest_first(distances: Sequence[float], among: Sequence[int]) -> list[int]
         largest. Places with the same distance stay in the order they were given in.
     """
     return sorted(among, key=distances.__getitem__)
+
+
+def nearest_recording(
+    distances: Sequence[float], names: Sequence[str], *, place: int
+) -> str | None:
+    """Give the recording nearest to one file, among the recordings the file is not a form of.
+
+    The nearest file is looked for among the files of other recordings, and the result is
+    the recording of that file and not the file. So it does not change with which of the
+    forms of a recording happens to be the nearest. Files at the same distance are taken in
+    the order of their places.
+
+    Args:
+        distances: The distance of each file from the one file, by the place of the file.
+        names: The name of each file, by its place. `source_of` reads the recording off it.
+        place: The place of the one file.
+
+    Returns:
+        The recording, or `None` when every file is a form of the recording of the one file.
+
+    Raises:
+        ValueError: If there are not as many distances as names.
+    """
+    if len(distances) != len(names):
+        raise ValueError(
+            f"every file needs a distance and a name: there are {len(distances)} distances "
+            f"and {len(names)} names"
+        )
+    sources = [source_of(name) for name in names]
+    others = [other for other, source in enumerate(sources) if source != sources[place]]
+    nearest = nearest_first(distances, others)[:1]
+    return sources[nearest[0]] if nearest else None
+
+
+def worst_of(numbers: Mapping[str, float | None]) -> tuple[float | None, str]:
+    """Give the largest of some numbers for a check to be judged by, and what to say of it.
+
+    A check judged by the largest of its numbers must not pass because one of them is
+    missing. So there is a largest only when every number is known. A number is unknown
+    when it is `None`, and when it is not a number, wherever it stands among the others:
+    taken as they come, such a one would be passed over or not, going by its place.
+
+    Args:
+        numbers: The numbers, each under the name of what it belongs to.
+
+    Returns:
+        The largest number and the name it is under, which is the first given of those
+        with that number. When a number is unknown, `None` and the words "has none" after
+        the name of the first such number. When there are no numbers, `None` and the words
+        "there is none".
+    """
+    known: dict[str, float] = {}
+    for name, number in numbers.items():
+        if number is None or math.isnan(number):
+            return None, f"{name} has none"
+        known[name] = number
+    if not known:
+        return None, "there is none"
+    worst = max(known, key=known.__getitem__)
+    return known[worst], worst
+
+
+def report_passes(checks: Sequence[Check]) -> bool:
+    """Say whether a report passes as a whole, which it does when no judged check fails."""
+    return all(check.verdict is not Verdict.FAILS for check in checks)
 
 
 def rank_correlation(values: Sequence[float], reference: Sequence[float]) -> float | None:
@@ -1316,29 +1412,90 @@ def format_forms(pairs: Sequence[FormComparison]) -> str:
 
 
 def format_summary(checks: Sequence[Check]) -> str:
-    """Give one line for each check: its name, what its key number measures, and the number.
+    """Give one line for each check: what it measures, the number, the limit and the verdict.
 
-    The lines are in the order of `checks`. When there is no check, one line says so.
+    A line has the name of the check, what its key number measures, the number, the limit
+    as "at most" and the limit or "no limit" without one, and the verdict. The lines are in
+    the order of `checks`. When there is no check, one line says so.
     """
     if not checks:
         return "no check was recorded\n"
-    return _table([(check.name, check.quantity, format_number(check.number)) for check in checks])
+    return _table(
+        [
+            (
+                check.name,
+                check.quantity,
+                format_number(check.number),
+                _NO_LIMIT if check.limit is None else _limit(check.limit),
+                check.verdict.value,
+            )
+            for check in checks
+        ]
+    )
 
 
-def format_report(header: Header, inputs: Sequence[InputFile], checks: Sequence[Check]) -> str:
+def format_result(checks: Sequence[Check]) -> str:
+    """Give the overall result as one line: whether the report passes, and three counts.
+
+    The counts are of the judged checks that pass, of those that fail, and of the checks
+    that are not judged.
+    """
+    verdicts = [check.verdict for check in checks]
+    overall = Verdict.PASSES if report_passes(checks) else Verdict.FAILS
+    return (
+        f"Result: {overall.value}. Judged lines that pass: {verdicts.count(Verdict.PASSES)}, "
+        f"that fail: {verdicts.count(Verdict.FAILS)}. Lines not judged: "
+        f"{verdicts.count(Verdict.NOT_JUDGED)}.\n"
+    )
+
+
+def format_report(
+    header: Header, inputs: Sequence[InputFile], checks: Sequence[Check], *, about_limits: str
+) -> str:
     """Put a whole report together.
 
-    Under its title the report has the header, the table of the inputs, the summary of the
-    checks, and then the detail of each check in a section of its own, in the order of
-    `checks`.
+    Under its title the report has the header, the table of the inputs and the summary:
+    what the report has to say about its limits, the lines of the checks, and the overall
+    result. Then comes the detail of each check in a section of its own, in the order of
+    `checks`. The section of a judged check says first what its limit is and how the check
+    went.
+
+    Args:
+        header: What the report was made with.
+        inputs: The audio files the versions were compared on.
+        checks: The checks, in the order to show them in.
+        about_limits: What a limit of this report is and is not, as lines of text with a
+            newline at the end.
     """
+    summary = "\n".join([about_limits, format_summary(checks), format_result(checks)])
     sections = [
         _section(_TITLE, "=", format_header(header)),
         _section("Inputs", "-", format_inputs(inputs)),
-        _section("Summary", "-", format_summary(checks)),
-        *(_section(check.name, "-", check.detail) for check in checks),
+        _section("Summary", "-", summary),
+        *(_section(check.name, "-", _judgement(check) + check.detail) for check in checks),
     ]
     return "\n".join(sections)
+
+
+def _limit(limit: float | int) -> str:
+    """Give a limit as the report prints it."""
+    return f"at most {format_number(limit)}"
+
+
+def _judgement(check: Check) -> str:
+    """Give what the section of a judged check says first, and nothing for any other check.
+
+    It is what the key number measures, the number beside its limit and the verdict, with
+    an empty line after them.
+    """
+    if check.limit is None:
+        return ""
+    return (
+        f"The number judged: {check.quantity}.\n"
+        f"It is {format_number(check.number)} and may be {_limit(check.limit)}: the check "
+        f"{check.verdict.value}.\n"
+        "\n"
+    )
 
 
 def _alike(arrays: Mapping[str, mx.array]) -> dict[tuple[object, ...], list[str]]:

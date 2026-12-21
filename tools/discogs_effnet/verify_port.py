@@ -11,6 +11,12 @@ It prints a report and saves a copy of it as a text file, in the folder given wi
 which audio files it used, and then what each check found. The audio is only read: none of
 it goes into the report.
 
+Most checks are judged: the key number of each may be at most a limit, which is set in this
+file, and the summary of the report says of every line whether it passes. The exit status
+is 0 when no judged check fails, 3 when one does, and 1 when a file or the folder named in
+the arguments cannot be used. Arguments that cannot be read at all end the script with 2,
+as usual.
+
 Audio files whose names are the same up to a double underscore, such as `jazz__mono.flac`
 and `jazz__stereo.mp3`, are taken to be forms of one recording. Where a check looks for
 the nearest other recording of a file, it passes over the other forms of the same one.
@@ -18,6 +24,7 @@ the nearest other recording of a file, it passes over the other forms of the sam
 
 import argparse
 import hashlib
+import math
 import os
 import platform
 import subprocess
@@ -59,17 +66,21 @@ from _report import (
     format_number,
     format_parts,
     format_report,
+    format_result,
     format_samples,
     format_spectrograms,
     format_vectors,
     group_errors,
     match_arrays,
     nearest_first,
+    nearest_recording,
     pairwise_cosine_distances,
     relative_error,
+    report_passes,
     shared_frames,
     source_of,
     statistics,
+    worst_of,
     worst_place,
 )
 from onnx import numpy_helper
@@ -96,6 +107,102 @@ from mlx_music_similarity.pipeline._runner import Decoder, analyze_tracks
 
 # The name of the saved copy of the report, in the output folder.
 _REPORT_NAME = "verification-report.txt"
+
+# The exit status of the script when a file or the folder named in its arguments cannot be
+# used, and when the report was made and a judged check fails. They differ from each other
+# and from the 2 that the reading of the arguments ends with, so that a caller can tell
+# the three apart.
+_EXIT_UNUSABLE = 1
+_EXIT_FAILED = 3
+
+# The limits. A judged check passes when its key number is at most its limit. For each one
+# the comment gives what was measured, which is what the last run over 22 audio files gave
+# on one machine before the limit was set, and why the limit is where it is.
+
+# Arrays the conversion of the weights does not account for. Measured: 0. The conversion
+# moves values and rounds none, so there is no margin to leave: one array is a defect.
+_CONVERSION_LIMIT = 0
+
+# The Euclidean error of the worst part of the network by itself. Measured: 6.0e-07, the
+# rounding of float32 through one part. The limit leaves a margin of some 17 times over it.
+_PARTS_LIMIT = 1e-05
+
+# The Euclidean error of the embeddings of the whole network. Measured: 2.0e-06. The two
+# code paths of MLX alone are 9e-07 apart, and a defect in the structure of the network
+# gives 1e-02 or more, so the limit lies a factor of 50 above the one and a factor of 100
+# below the other.
+_WHOLE_LIMIT = 1e-04
+
+# The Euclidean error of the spectrograms over the frames both versions have. Measured:
+# 3.5e-06, between two programs that work in float32. The limit leaves a margin of some 9
+# times over it.
+_SPECTROGRAM_LIMIT = 3e-05
+
+# The largest typical Euclidean error of a group of files against the reference's loader as
+# it is. Measured: 1.7e-02, which is what two different resamplers leave between them on
+# music. A mixdown that raised the level, which the port had at one time, put every file of
+# two channels at 0.41: a defect of that kind is what this limit is there to catch.
+_GROUPS_LIMIT = 0.1
+
+# Files the port has out of step with the reference's loader as it is, or at another
+# length. Measured: 0. A count, with no margin to leave.
+_OFFSET_LIMIT = 0
+
+# The largest 1 - cosine between the port's vector of the reference's samples and the
+# reference's vector. Measured: 4.9e-10. Everything of the port but its decoding is in this
+# number, and nothing of another program's resampler, so it is the strictest statement the
+# report makes. The limit leaves a margin of some 20 times.
+_SAME_SAMPLES_LIMIT = 1e-08
+
+# The largest 1 - cosine between the port's vector of a file and the reference's, each made
+# from the file by its own means. Measured: 1.7e-02. This is a bound on gross errors and no
+# more: the reference's own vectors from the two settings of its loader were 3.8e-02 apart
+# on a typical file and 6.2e-02 at worst, so the limit is set at how far the reference is
+# from itself. An error of 3 dB in the level of the samples would mostly pass under it. It
+# is the limit of the groups, above, that catches an error of that kind.
+_DISTANCE_LIMIT = 5e-02
+
+# Files the two versions cut into different numbers of patches, or that only one of them
+# made a vector of. Measured: 0. A count, with no margin to leave.
+_PATCHES_LIMIT = 0
+
+# Files with another recording nearest under the port than under the reference. Measured:
+# 0. A count, with no margin to leave. The recordings given when it was measured are far
+# enough apart that no rounding changes which is the nearest.
+_RECORDINGS_LIMIT = 0
+
+# The largest Euclidean error of a rule of the port for combining embeddings against
+# NumPy's rule of that name, on the same embeddings. Measured: 1.9e-07, for the mean, and 0
+# for the other two rules. The limit leaves a margin of some 50 times over rounding.
+_RULES_LIMIT = 1e-05
+
+# The largest Euclidean error of the embeddings of a file among those of other files
+# against the same alone. Measured: 1.1e-06, which comes of the sizes of the batches and
+# not of what is in them. The limit leaves a margin of some 9 times.
+_BATCHES_LIMIT = 1e-05
+
+# The largest Euclidean error between the vectors of a file from two runs. Measured: 0. The
+# limit is not 0, since two runs may put a patch into batches of different sizes, and MLX
+# then gives it other bits, some 9e-07 apart. The section of the check says more.
+_DETERMINISM_LIMIT = 1e-05
+
+# Three lines of the summary have no limit and are not judged. The largest error of the
+# samples of a single file, measured at 1.5e-01, is between two different resamplers, and
+# white noise is its worst case. The largest ratio of the port's distance from the
+# reference to the distance of the nearest other recording, measured at 2.9e-02, depends on
+# which recordings are given. The files with another file nearest, measured at 3 of 22, were
+# three forms of one recording that the reference has within 5e-10 of each other.
+
+# What the report says about its limits, before the lines of its summary.
+_LIMITS = (
+    "Each line is a check, with its key number. A line with a limit is judged: it passes\n"
+    "when the number is at most the limit, and fails when it is above it or undefined. The\n"
+    "limits are set with a margin over what was measured on one machine, at a level that a\n"
+    "real defect of the port would exceed by far. So they tell a port that is wrong from one\n"
+    "that is right, and are not the accuracy of the port, which the numbers themselves give.\n"
+    "A line that is not judged is a measurement kept for the reader: it depends on which\n"
+    "files are given, or it compares the resamplers of two different programs.\n"
+)
 
 # The libraries whose versions the report gives: the name to print for each, and the name
 # it is installed under.
@@ -213,12 +320,18 @@ _SPECTROGRAM = (
     "that 1 + 10000 times the energy of the band differs by a factor of 10 to the power d.\n"
 )
 
-# The names of the two checks of the decoding, and what the key number of each measures.
-# The second is only in a report when some file has an offset.
+# The names of the three checks of the decoding, and what the key number of each measures.
 _DECODING_CHECK = "decoding and resampling"
 _DECODING_QUANTITY = "largest relative error of the samples of a file once aligned, Euclidean"
+_GROUPS_CHECK = "decoding and resampling, by group"
+_GROUPS_QUANTITY = (
+    "largest typical relative error of a group of files against the reference, Euclidean"
+)
 _OFFSET_CHECK = "decoding offset"
-_OFFSET_QUANTITY = "offset furthest from zero, in samples"
+_OFFSET_QUANTITY = (
+    "files with an offset other than 0, no offset found or another number of samples than "
+    "the reference"
+)
 
 # The sample rate Essentia's loader is asked for. It is written out here and not taken from
 # the method, whose own description of the audio makes the port's side, so that a wrong
@@ -249,7 +362,10 @@ _DECODING = (
     "Each audio file is turned into mono samples twice, by the port and by the reference,\n"
     "and the two are compared sample by sample. The two decode and resample with different\n"
     "programs, so they are not expected to agree to rounding. This section measures how far\n"
-    "apart they are and what the distance depends on, and judges nothing.\n"
+    "apart they are and what the distance depends on. Its line of the summary, the largest\n"
+    "error of a single file, is not judged: how far apart two resamplers are depends on the\n"
+    "audio, and is largest for noise. What is judged is in the two sections after this: the\n"
+    "typical error of each group of files, and the offsets and the lengths.\n"
     "\n"
     "The port: the package's own decoding, given the description of the audio that the\n"
     "method holds. It runs the ffmpeg program once for a file, which decodes the file, mixes\n"
@@ -300,22 +416,73 @@ _DECODING = (
     "and the worst is the largest of them.\n"
 )
 
-# The names of the five checks of the vectors, and what the key number of each measures.
+# What the check of the groups says first.
+_GROUPS = (
+    "The groups are those of the section before this, taken against the reference: the files\n"
+    "of one codec, of one sample rate and of one number of channels, each group with the\n"
+    "median of the Euclidean errors of its files as its typical error. The number judged is\n"
+    "the largest of these typical errors.\n"
+    "\n"
+    "The error of one file says more about its audio than about the port. A step of the port\n"
+    "that is wrong for a kind of file moves every file of that kind, and with them the\n"
+    "typical error of their group. A mixdown that raised the level, which the port had at\n"
+    "one time, put every file of two channels at an error of 0.41.\n"
+)
+
+# What the check of the offsets says first.
+_OFFSETS = (
+    "An offset is by how many samples the port has the audio later than the other version,\n"
+    "and is below zero when it has it earlier. How it is found, and what it means for a\n"
+    "steady tone, is in the section on the decoding and resampling.\n"
+    "\n"
+    "The number judged is how many files the port has out of step with the reference or at\n"
+    "another length: the files that, against the reference, have an offset other than 0, no\n"
+    "offset found, or another number of samples than the reference. No offset is found for\n"
+    "a file that is silent or too short for a stretch to be slid over, so such a file among\n"
+    "the files given fails this check.\n"
+    "\n"
+    "The other way of loading is listed and not counted. What it shows lies between the two\n"
+    "settings of the reference's own loader, and is not the port's. When the limit was set,\n"
+    "the loader at its fastest gave one sample more than the reference for every file, and a\n"
+    "steady tone fitted it best at an offset other than 0.\n"
+)
+
+# The names of the nine checks of the vectors, and what the key number of each measures.
 _VECTORS_CHECK = "vectors, end to end"
 _VECTORS_QUANTITY = (
     "largest ratio of the port's distance from the reference to the distance of the nearest "
     "other recording"
 )
+_SAME_SAMPLES_CHECK = "vectors, from the same samples"
+_SAME_SAMPLES_QUANTITY = (
+    "largest 1 - cosine between the port's vector of the reference's samples of a file and "
+    "the reference's"
+)
+_PATCHES_CHECK = "vectors, number of patches"
+_PATCHES_QUANTITY = (
+    "files with another number of patches under the port than under the reference, or a "
+    "vector from one of them only"
+)
 _DISTANCE_CHECK = "vectors, distance from the reference"
 _DISTANCE_QUANTITY = "largest 1 - cosine between the port's vector of a file and the reference's"
+_RULES_CHECK = "combining rules"
+_RULES_QUANTITY = (
+    "largest relative error of a rule of the port against NumPy's on the same embeddings, Euclidean"
+)
 _RANKING_CHECK = "ranking among the files"
 _RANKING_QUANTITY = "files with another file nearest under the port than under the reference"
+_RECORDINGS_CHECK = "ranking among the recordings"
+_RECORDINGS_QUANTITY = (
+    "files with another recording nearest under the port than under the reference"
+)
 _BATCHES_CHECK = "batch independence"
 _BATCHES_QUANTITY = (
     "largest relative error of the embeddings of a file among those of other files, Euclidean"
 )
 _DETERMINISM_CHECK = "determinism"
-_DETERMINISM_QUANTITY = "files whose vectors of two runs differ in any bit"
+_DETERMINISM_QUANTITY = (
+    "largest relative error between the vectors of a file from two runs, Euclidean"
+)
 
 # The output of the original model that Essentia's predictor is asked for. The description
 # published with the model gives this one for the embeddings of 1280 values, and the one
@@ -348,7 +515,11 @@ _VECTORS = (
     "by its own means all the way from the file: its own decoding, spectrogram and network,\n"
     "and its own rule for combining the embeddings of the patches. So whatever the checks\n"
     "before this one found between the two versions of one step is in these vectors all at\n"
-    "once. This section measures how far apart the vectors are, and judges nothing.\n"
+    "once. This section measures how far apart the vectors are. Its line of the summary, the\n"
+    "largest ratio, is not judged: the ratio of a file depends on which other recordings are\n"
+    "among the files given. What is judged is in the three sections after this, which go by\n"
+    "the tables here: the distances from the same samples, the numbers of patches, and the\n"
+    "distances end to end.\n"
     "\n"
     "The port. The `analyze` of the package's library could not be used: until the weights\n"
     "are published the package pins a placeholder for their hash, so its check of the\n"
@@ -401,13 +572,42 @@ _VECTORS = (
     "recordings are nearest to the file.\n"
 )
 
-# What the second check of the vectors says first.
+# What the check of the vectors from the same samples says first.
+_SAME_SAMPLES = (
+    "This is the strictest statement the report makes about the port, and it leaves out\n"
+    "nothing but the decoding. For each file the reference made a vector of, the port's\n"
+    "preparation, network and rule are given the very samples the reference's loader gave,\n"
+    "and the vector they make is set against the reference's. The distance is 1 less the\n"
+    "cosine between the two. These are the distances under 'same samples' in the first\n"
+    "table of the section before this. A file of whose samples the port made no vector has\n"
+    "no distance, and the check then fails.\n"
+)
+
+# What the check of the numbers of patches says first.
+_PATCHES = (
+    "The port and the reference should cut a file into as many patches. The numbers are\n"
+    "those under 'patches' in the first table of the section on the vectors end to end: the\n"
+    "rows the reference's predictor gave from its own loading of the file, and the patches\n"
+    "the method made of the samples the port decoded. Counted are the files with different\n"
+    "numbers under the two, and the files that only one of the two made a vector of. A file\n"
+    "that neither made a vector of is not counted.\n"
+)
+
+# What the check of the distances says first.
 _DISTANCE = (
-    "The vectors are those of the section before this, where the distances of every file\n"
-    "are in the tables. Here they are summed up and set beside other distances, to show\n"
-    "what the distance between the port and the reference comes from and what it is next to.\n"
-    "A distance is 1 less a cosine throughout. Of some distances, the typical one is their\n"
-    "median and the worst the largest.\n"
+    "The vectors are those of the section on the vectors end to end, where the distances of\n"
+    "every file are in the tables. Here they are summed up and set beside other distances,\n"
+    "to show what the distance between the port and the reference comes from and what it is\n"
+    "next to. A distance is 1 less a cosine throughout. Of some distances, the typical one\n"
+    "is their median and the worst the largest.\n"
+    "\n"
+    "The limit of this check is a bound on gross errors and no more. The reference's own two\n"
+    "vectors of a file, one from each setting of its loader, are about as far apart as the\n"
+    "limit: when it was set they were 3.8e-02 apart on a typical file and 6.2e-02 at worst,\n"
+    "and what they are on the files given here is below, under the two ways of loading. So\n"
+    "the limit is set at how far the reference is from itself, and not at how near the port\n"
+    "comes. An error of 3 dB in the level of the samples would mostly pass under it. It is\n"
+    "the check of the decoding by group that catches an error of that kind.\n"
 )
 
 # What it says before the distances are split by where they come from.
@@ -438,6 +638,14 @@ _RULES = (
     "file, as in the check of the batches below.\n"
 )
 
+# What the check of the rules says first.
+_RULES_JUDGED = (
+    "The errors are those of the section before this, under the rule of the port against\n"
+    "NumPy's on the same embeddings: for each of the three rules and each file, the relative\n"
+    "error of the vector the port's rule makes against the one NumPy's makes, Euclidean. The\n"
+    "number judged is the largest of them all.\n"
+)
+
 # What the check of the ranking says first.
 _RANKING = (
     "Each version puts the files in an order about every file: the other files from the\n"
@@ -453,6 +661,23 @@ _RANKING = (
     "With a couple of dozen files this is a smoke test and not a measurement: it would show\n"
     "a port that orders tracks wrongly, and it says little about how often the nearest\n"
     "tracks would differ in a library of many.\n"
+    "\n"
+    "The count of files with another nearest file is not judged. The forms of one recording\n"
+    "can lie nearer to each other under the reference than the port lies to the reference,\n"
+    "and which of them is the nearest then turns on rounding. The section after this judges\n"
+    "the nearest recording instead.\n"
+)
+
+# What the check of the ranking among the recordings says first.
+_RECORDINGS = (
+    "For each file, each version has a nearest file among the files of other recordings: the\n"
+    "other forms of the recording of the file are passed over. Files are forms of one\n"
+    "recording when their names are the same up to the first double underscore. What is\n"
+    "compared is the recording of that nearest file and not the file, so it does not matter\n"
+    "which form of a recording is the nearest. The distances are those of the section before\n"
+    "this. The number judged is how many files have another recording nearest under the\n"
+    "port than under the reference. Among files of fewer than two recordings there is\n"
+    "nothing to rank, and the check is then not judged.\n"
 )
 
 # What the check of the batches says first.
@@ -485,10 +710,21 @@ _BATCHES = (
 _DETERMINISM = (
     "The port's vectors of the checks before this come from one run of the package over the\n"
     "files. Here the same run is made a second time, with nothing kept from the first: every\n"
-    "file is decoded again, prepared again and taken through the network again. The two\n"
-    "vectors of a file are the same when every bit of one is the bit at its place in the\n"
-    "other. The threads of a run finish their files in whatever order they do, so the\n"
-    "batches of the two runs need not hold the same patches side by side.\n"
+    "file is decoded again, prepared again and taken through the network again. The error\n"
+    "of a file is the relative error of its vector from the second run against its vector\n"
+    "from the first, Euclidean: the size of the difference over the size of the first. The\n"
+    "number judged is the largest error of a file. A file with a vector from one of the runs\n"
+    "only has no error, and the check then fails.\n"
+    "\n"
+    "The check is judged by a tolerance and not by the bits, for this reason. MLX gives a\n"
+    "patch the same bits whatever else is in its batch, and not whatever the size of the\n"
+    "batch. Measured when the limit was set: the same bits in batches of 33 to 64 patches,\n"
+    "and other bits, 9e-07 apart, in batches of 32 or fewer. A run ends with a batch that is\n"
+    "not full. The threads of a run finish their files in whatever order they do, and that\n"
+    "order settles which patches fall in the last batch. So two runs can differ at the level\n"
+    "of rounding without a defect. How many files have the same bits from both runs is\n"
+    "given below for information: the two vectors of a file are the same when every bit of\n"
+    "one is the bit at its place in the other.\n"
 )
 
 
@@ -632,13 +868,17 @@ class _KeepingDecoder:
 
 
 def main(arguments: Sequence[str] | None = None) -> int:
-    """Make the report, print it and save it. The result is the exit code of the script."""
+    """Make the report, print it and save it. The result is the exit code of the script.
+
+    The code is 0 when no judged check of the report fails. The overall result is printed
+    once more after the report, where it is seen without scrolling back to the summary.
+    """
     options = _parser().parse_args(arguments)
     problems = _problems(options)
     if problems:
         for problem in problems:
             print(problem, file=sys.stderr)
-        return 1
+        return _EXIT_UNUSABLE
 
     method = DiscogsEffnet()
     header = Header(
@@ -670,12 +910,13 @@ def main(arguments: Sequence[str] | None = None) -> int:
         *_check_vectors(options.original, options.weights, options.audio, inputs, method),
     ]
 
-    report = format_report(header, inputs, checks)
+    report = format_report(header, inputs, checks, about_limits=_LIMITS)
     saved = _output_folder(options.output) / _REPORT_NAME
     saved.write_text(report, encoding="utf-8")
     sys.stdout.write(report)
     print(f"\nThe report was saved to {saved}")
-    return 0
+    sys.stdout.write(format_result(checks))
+    return 0 if report_passes(checks) else _EXIT_FAILED
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -860,6 +1101,7 @@ def _check_conversion(onnx_file: Path, weights_file: Path) -> Check:
         quantity="arrays not accounted for",
         number=unaccounted,
         detail=detail,
+        limit=_CONVERSION_LIMIT,
     )
 
 
@@ -909,8 +1151,20 @@ def _check_network(
             batch.turned_away,
         )
         return [
-            Check(name=_PARTS_CHECK, quantity=_PARTS_QUANTITY, number=None, detail=detail),
-            Check(name=_WHOLE_CHECK, quantity=_WHOLE_QUANTITY, number=None, detail=detail),
+            Check(
+                name=_PARTS_CHECK,
+                quantity=_PARTS_QUANTITY,
+                number=None,
+                detail=detail,
+                limit=_PARTS_LIMIT,
+            ),
+            Check(
+                name=_WHOLE_CHECK,
+                quantity=_WHOLE_QUANTITY,
+                number=None,
+                detail=detail,
+                limit=_WHOLE_LIMIT,
+            ),
         ]
     reference = _run_reference(onnx_file, batch.patches)
     network = load_network(weights_file)
@@ -927,8 +1181,8 @@ def _check_parts(network: EfficientNetB0, batch: _Batch, reference: _Reference) 
     on what the parts of the port before it made of the patches. The key number is the
     Euclidean error of the part that is worst by itself. When a part has no such error,
     because its output has not the shape of the reference's or because the error is
-    undefined, there is no saying which part is the worst: the key number is then
-    undefined, and what it measures names the first such part.
+    undefined or not a number, there is no saying which part is the worst: the key number
+    is then undefined, and what it measures names the first such part.
     """
     parts: dict[str, Callable[[mx.array], mx.array]] = {
         "stem": network.stem,
@@ -964,19 +1218,12 @@ def _check_parts(network: EfficientNetB0, batch: _Batch, reference: _Reference) 
         furthest.append(f"{name}: {_furthest(alone, expected, batch.sources, _GRID_AXES)}")
         given = expected
 
-    errors = {
-        part.name: None if part.isolated is None else part.isolated.euclidean
-        for part in comparisons
-    }
-    defined = {name: error for name, error in errors.items() if error is not None}
-    if len(defined) == len(errors):
-        worst = max(defined, key=defined.__getitem__)
-        number = defined[worst]
-        quantity = f"{_PARTS_QUANTITY} ({worst})"
-    else:
-        number = None
-        without = next(name for name in errors if name not in defined)
-        quantity = f"{_PARTS_QUANTITY} ({without} has none)"
+    number, which = worst_of(
+        {
+            part.name: None if part.isolated is None else part.isolated.euclidean
+            for part in comparisons
+        }
+    )
     detail = "".join(
         [
             _BATCH,
@@ -1001,7 +1248,13 @@ def _check_parts(network: EfficientNetB0, batch: _Batch, reference: _Reference) 
             ),
         ]
     )
-    return Check(name=_PARTS_CHECK, quantity=quantity, number=number, detail=detail)
+    return Check(
+        name=_PARTS_CHECK,
+        quantity=f"{_PARTS_QUANTITY} ({which})",
+        number=number,
+        detail=detail,
+        limit=_PARTS_LIMIT,
+    )
 
 
 def _check_embeddings(
@@ -1053,6 +1306,7 @@ def _check_embeddings(
         quantity=_WHOLE_QUANTITY,
         number=None if error is None else error.euclidean,
         detail="".join(lines),
+        limit=_WHOLE_LIMIT,
     )
 
 
@@ -1237,6 +1491,7 @@ def _check_spectrogram(audio: Sequence[Path], method: DiscogsEffnet) -> Check:
             quantity=_SPECTROGRAM_QUANTITY,
             number=None,
             detail="".join(lines),
+            limit=_SPECTROGRAM_LIMIT,
         )
 
     ours = mx.concatenate([ours for ours, _theirs in kept])
@@ -1269,6 +1524,7 @@ def _check_spectrogram(audio: Sequence[Path], method: DiscogsEffnet) -> Check:
         quantity=_SPECTROGRAM_QUANTITY,
         number=error.euclidean,
         detail="".join(lines),
+        limit=_SPECTROGRAM_LIMIT,
     )
 
 
@@ -1318,12 +1574,13 @@ def _check_decoding(
 
     Every file is decoded once by the package and loaded twice by Essentia, as the
     reference and at the fastest resampling the loader has. The port's samples are compared
-    with each, after the offset between the two is found and taken out. The result is one
-    check, whose key number is the largest Euclidean error of a file against the reference,
-    and a second check when some file has an offset other than zero. When a file has no
-    error against the reference, because nothing of it was compared or because the error
-    is undefined, there is no saying which file is the worst: the key number is then
-    undefined, and what it measures names the first such file.
+    with each, after the offset between the two is found and taken out. The result is
+    three checks. The first is not judged: its key number is the largest Euclidean error of
+    a file against the reference. When a file has no error against the reference, because
+    nothing of it was compared or because the error is undefined, there is no saying which
+    file is the worst: the key number is then undefined, and what it measures names the
+    first such file. The second judges the typical error of each group of files, and the
+    third the offsets and the lengths.
     """
     # What each way of loading is called in the report, and the quality it is asked for,
     # where `None` leaves the quality as the loader has it. The reference comes first.
@@ -1365,7 +1622,7 @@ def _check_decoding(
     for way, files in compared.items():
         lines += ["\n", *_decoding_tables(way, files, inputs)]
 
-    reference = next(iter(compared.values()))
+    reference_way, reference = next(iter(compared.items()))
     errors = {file.name: None if file.error is None else file.error.euclidean for file in reference}
     known = {name: error for name, error in errors.items() if error is not None}
     number: float | None
@@ -1377,11 +1634,11 @@ def _check_decoding(
         number = None
         without = next(name for name in errors if name not in known)
         quantity = f"{_DECODING_QUANTITY} ({without} has none)"
-    checks = [Check(name=_DECODING_CHECK, quantity=quantity, number=number, detail="".join(lines))]
-    offsets = _check_offsets(compared)
-    if offsets is not None:
-        checks.append(offsets)
-    return checks
+    return [
+        Check(name=_DECODING_CHECK, quantity=quantity, number=number, detail="".join(lines)),
+        _check_groups(reference_way, _groups(reference, inputs)),
+        _check_offsets(compared),
+    ]
 
 
 def _loader(path: Path, quality: int | None) -> es.MonoLoader:
@@ -1455,35 +1712,70 @@ def _groups(files: Sequence[SampleComparison], inputs: Sequence[InputFile]) -> l
     ]
 
 
-def _check_offsets(compared: Mapping[str, Sequence[SampleComparison]]) -> Check | None:
-    """Make the check that says some file has an offset, or `None` when no file has one.
+def _check_groups(way: str, groups: Sequence[ErrorGroup]) -> Check:
+    """Judge the decoding by the typical error of each group of files against the reference.
 
-    Its key number is the offset furthest from zero, with its sign, of any file against any
-    way of loading it, and its section lists every offset that is not zero.
+    The key number is the largest typical error of a group. It is undefined when a group
+    has none, which is when no file of the group has an error, and what it measures then
+    names the first such group.
+
+    Args:
+        way: What the reference's way of loading is called in the report.
+        groups: The groups of the files compared against the reference.
     """
+    number, which = worst_of({group.name: group.typical for group in groups})
+    return Check(
+        name=_GROUPS_CHECK,
+        quantity=f"{_GROUPS_QUANTITY} ({which})",
+        number=number,
+        detail="".join([_GROUPS, "\n", f"Against {way}:\n", "\n", format_groups(groups)]),
+        limit=_GROUPS_LIMIT,
+    )
+
+
+def _check_offsets(compared: Mapping[str, Sequence[SampleComparison]]) -> Check:
+    """Count the files the port has out of step with the reference, or at another length.
+
+    The reference is the first of the ways of loading. The key number is how many files
+    have, against it, an offset other than zero, no offset found, or another number of
+    samples than the reference. The section lists those files, and then every offset that
+    is not zero against any way of loading, which counts for nothing by itself.
+    """
+    reference_way, reference = next(iter(compared.items()))
+    counted = [
+        f"{file.name}: offset {'not found' if file.offset is None else file.offset}, "
+        f"{file.port_samples - file.reference_samples} more samples than the reference"
+        for file in reference
+        if file.offset != 0 or file.port_samples != file.reference_samples
+    ]
     found = [
         (file.offset, file.name, way)
         for way, files in compared.items()
         for file in files
         if file.offset
     ]
-    if not found:
-        return None
-    furthest, name, way = max(found, key=lambda offset: abs(offset[0]))
-    detail = (
-        "An offset is by how many samples the port has the audio later than the other\n"
-        "version, and is below zero when it has it earlier. How it is found, and what it\n"
-        "means for a steady tone, is in the section before this.\n"
-        "\n"
-    ) + _listing(
-        "offsets other than 0",
-        [f"{file}, against {against}: {offset}" for offset, file, against in found],
+    detail = "".join(
+        [
+            _OFFSETS,
+            "\n",
+            f"Against {reference_way}:\n",
+            _listing(
+                "files counted, each with its offset and how many more samples the port has of it",
+                counted,
+            ),
+            "\n",
+            _listing(
+                "offsets other than 0, against either way of loading",
+                [f"{file}, against {against}: {offset}" for offset, file, against in found],
+            ),
+        ]
     )
     return Check(
         name=_OFFSET_CHECK,
-        quantity=f"{_OFFSET_QUANTITY} ({name}, against {way})",
-        number=furthest,
+        quantity=f"{_OFFSET_QUANTITY}, of {len(reference)}",
+        number=len(counted),
         detail=detail,
+        limit=_OFFSET_LIMIT,
     )
 
 
@@ -1497,10 +1789,12 @@ def _check_vectors(
     """Compare the vector the port makes of each audio file with the reference's, end to end.
 
     Every file goes through the pipeline of the package twice and through Essentia twice,
-    once for each way of loading it, and what they make is used by all five checks that
-    come of this: the vectors set against the distance between recordings, the distance of
-    the port from the reference by itself, the ranking of the files, whether a batch
-    changes an embedding, and whether a second run gives the same vectors.
+    once for each way of loading it, and what they make is used by all nine checks that
+    come of this: the vectors set against the distance between recordings, the vectors the
+    port makes of the reference's samples, the numbers of patches, the distance of the port
+    from the reference by itself, the rules for combining, the ranking of the files and
+    that of the recordings, whether a batch changes an embedding, and whether a second run
+    gives the same vectors.
     """
     names = [path.name for path in audio]
     left_alone = _loader(audio[0], None).paramValue(_QUALITY)
@@ -1521,8 +1815,10 @@ def _check_vectors(
     reference = next(iter(loaded.values()))
     return [
         _check_ratios(names, port, loaded, compared, predictor, method),
-        _check_distances(inputs, port, loaded, compared),
-        _check_ranking(names, port, reference.vectors(_REFERENCE_RULE)),
+        _check_same_samples(names, reference),
+        _check_patches(names, port, reference),
+        *_check_distances(inputs, port, loaded, compared),
+        *_check_ranking(names, port, reference.vectors(_REFERENCE_RULE)),
         _check_batches(names, port, among_others, method),
         _check_determinism(names, port),
     ]
@@ -1796,19 +2092,93 @@ def _check_ratios(
     return Check(name=_VECTORS_CHECK, quantity=quantity, number=number, detail="".join(lines))
 
 
+def _check_same_samples(names: Sequence[str], reference: _Loaded) -> Check:
+    """Judge the vectors the port makes of the very samples the reference made its own of.
+
+    The key number is the largest distance of such a vector from the reference's, over the
+    files the reference made a vector of. It is undefined when the port made no vector of
+    the samples of one of them, and what it measures then names the first such file.
+    """
+    theirs = reference.vectors(_REFERENCE_RULE)
+    distances = {
+        names[place]: _distance(reference.same_samples[place], vector)
+        if place in reference.same_samples
+        else None
+        for place, vector in theirs.items()
+    }
+    number, which = worst_of(distances)
+    detail = "".join(
+        [
+            _SAME_SAMPLES,
+            "\n",
+            f"files the reference made a vector of: {len(theirs)}\n",
+            _listing(
+                "files among them of whose samples the port made no vector",
+                [name for name, distance in distances.items() if distance is None],
+            ),
+            f"{_summed_up(group_errors('1 - cosine', distances))}\n",
+        ]
+    )
+    return Check(
+        name=_SAME_SAMPLES_CHECK,
+        quantity=f"{_SAME_SAMPLES_QUANTITY} ({which})",
+        number=number,
+        detail=detail,
+        limit=_SAME_SAMPLES_LIMIT,
+    )
+
+
+def _check_patches(names: Sequence[str], port: _Port, reference: _Loaded) -> Check:
+    """Count the files the port and the reference do not cut into as many patches.
+
+    The key number is how many files have different numbers of patches under the two, or a
+    vector from one of them only. The reference made a vector of a file when its predictor
+    gave a row for it.
+    """
+    theirs = {place for place, made in reference.embeddings.items() if len(made)}
+    ours = port.vectors.keys()
+    one_only = [
+        f"{names[place]}: {'the port' if place in ours else 'the reference'} only"
+        for place in sorted(ours ^ theirs)
+    ]
+    other_number = [
+        f"{names[place]}: the reference {made}, the port {cut}"
+        for place in sorted(ours & theirs)
+        if (made := reference.embeddings[place].shape[0]) != (cut := port.patches[place].shape[0])
+    ]
+    detail = "".join(
+        [
+            _PATCHES,
+            "\n",
+            f"files both made a vector of: {len(ours & theirs)} of {len(names)}\n",
+            _listing("files with different numbers of patches", other_number),
+            _listing("files that only one of the two made a vector of", one_only),
+        ]
+    )
+    return Check(
+        name=_PATCHES_CHECK,
+        quantity=f"{_PATCHES_QUANTITY}, of {len(names)}",
+        number=len(other_number) + len(one_only),
+        detail=detail,
+        limit=_PATCHES_LIMIT,
+    )
+
+
 def _check_distances(
     inputs: Sequence[InputFile],
     port: _Port,
     loaded: Mapping[str, _Loaded],
     compared: Mapping[str, Mapping[int, VectorComparison]],
-) -> Check:
+) -> list[Check]:
     """Sum up the distance of the port's vectors from the reference's, and what it is made of.
 
     The distances are set beside those from the same samples, beside the distance between
     the two ways of loading, beside the distances between the reference's own vectors of
     the forms of one recording, and they are taken under each of the three rules. The key
     number is the largest end-to-end distance of a file against the reference, which is
-    undefined when no file was compared.
+    undefined when no file was compared, and when the distance of a file is not a number.
+    A second check judges the rules for combining by themselves, with the errors this one
+    works out for its section.
     """
     names = [file.name for file in inputs]
     (reference_way, reference), *others = loaded.items()
@@ -1884,17 +2254,47 @@ def _check_distances(
     else:
         lines.append("No two of the files compared are forms of one recording.\n")
 
-    lines += ["\n", _RULES, "\n", *_rule_lines(names, port, reference)]
+    rule_lines, rule_errors = _rule_lines(names, port, reference)
+    lines += ["\n", _RULES, "\n", *rule_lines]
 
-    distances = {file.name: file.distance for file in files.values()}
-    if distances:
-        worst = max(distances, key=distances.__getitem__)
-        number: float | None = distances[worst]
-        quantity = f"{_DISTANCE_QUANTITY} ({worst})"
-    else:
-        number = None
-        quantity = f"{_DISTANCE_QUANTITY} (no file was compared)"
-    return Check(name=_DISTANCE_CHECK, quantity=quantity, number=number, detail="".join(lines))
+    number, which = worst_of({file.name: file.distance for file in files.values()})
+    return [
+        Check(
+            name=_DISTANCE_CHECK,
+            quantity=f"{_DISTANCE_QUANTITY} ({which})",
+            number=number,
+            detail="".join(lines),
+            limit=_DISTANCE_LIMIT,
+        ),
+        _check_rules(rule_errors),
+    ]
+
+
+def _check_rules(errors: Mapping[str, float | None]) -> Check:
+    """Judge the rules of the port for combining embeddings against NumPy's, by themselves.
+
+    The key number is the largest error of a rule on a file. It is undefined when there is
+    no error at all, and when one is undefined, and what it measures then says which.
+
+    Args:
+        errors: The error of each rule on each file, under the rule and the name of the
+            file.
+    """
+    number, which = worst_of(errors)
+    detail = "".join(
+        [
+            _RULES_JUDGED,
+            "\n",
+            f"{_summed_up(group_errors('every rule', errors), of='vectors')}\n",
+        ]
+    )
+    return Check(
+        name=_RULES_CHECK,
+        quantity=f"{_RULES_QUANTITY} ({which})",
+        number=number,
+        detail=detail,
+        limit=_RULES_LIMIT,
+    )
 
 
 def _compare_forms(
@@ -1920,15 +2320,20 @@ def _compare_forms(
     ]
 
 
-def _rule_lines(names: Sequence[str], port: _Port, reference: _Loaded) -> list[str]:
+def _rule_lines(
+    names: Sequence[str], port: _Port, reference: _Loaded
+) -> tuple[list[str], dict[str, float | None]]:
     """Try each rule of the method against NumPy's, alone and end to end, and say what came of it.
 
     The result is the lines of that part of the section: for each rule, the error of the
     rule of the port against NumPy's on the port's own embeddings, and the distance between
     the port's vector and the reference's under the rule, each summed up over the files.
+    With them come the errors of the rules alone that the lines sum up, each under its rule
+    and the name of its file.
     """
     alone = []
     end_to_end = []
+    every_error: dict[str, float | None] = {}
     for rule, numpy_rule in _NUMPY_RULES.items():
         ruled = DiscogsEffnet(pooling=rule)
         theirs = reference.vectors(rule)
@@ -1942,6 +2347,7 @@ def _rule_lines(names: Sequence[str], port: _Port, reference: _Loaded) -> list[s
                 distances[names[place]] = _distance(ours, theirs[place])
         alone.append(_summed_up(group_errors(rule, errors)))
         end_to_end.append(_summed_up(group_errors(rule, distances)))
+        every_error |= {f"{rule}, {name}": error for name, error in errors.items()}
     return [
         _listing(
             "the rule of the port against NumPy's, on the same embeddings (relative error, "
@@ -1952,24 +2358,31 @@ def _rule_lines(names: Sequence[str], port: _Port, reference: _Loaded) -> list[s
             "the port's vector against the reference's under each rule, end to end (1 - cosine)",
             end_to_end,
         ),
-    ]
+    ], every_error
 
 
-def _check_ranking(names: Sequence[str], port: _Port, reference: Mapping[int, mx.array]) -> Check:
+def _check_ranking(
+    names: Sequence[str], port: _Port, reference: Mapping[int, mx.array]
+) -> list[Check]:
     """Compare the order of the other files about each file under the port and the reference.
 
-    The files are those both versions made a vector of. The key number is how many of them
-    have another file nearest under the port than under the reference, which is undefined
-    when no file was compared.
+    The files are those both versions made a vector of. The result is two checks. The key
+    number of the first is how many files have another file nearest under the port than
+    under the reference, which is undefined when no file was compared, and it is not
+    judged. The second judges the same by the recording of the nearest file.
     """
     places = sorted(port.vectors.keys() & reference.keys())
     if not places:
-        return Check(
-            name=_RANKING_CHECK,
-            quantity=_RANKING_QUANTITY,
-            number=None,
-            detail=_RANKING + "\nNo file has a vector in both versions, so nothing is ranked.\n",
-        )
+        return [
+            Check(
+                name=_RANKING_CHECK,
+                quantity=_RANKING_QUANTITY,
+                number=None,
+                detail=_RANKING
+                + "\nNo file has a vector in both versions, so nothing is ranked.\n",
+            ),
+            _check_recordings([], [], []),
+        ]
     ours = _nested(pairwise_cosine_distances(mx.stack([port.vectors[place] for place in places])))
     theirs = _nested(pairwise_cosine_distances(mx.stack([reference[place] for place in places])))
     files = [names[place] for place in places]
@@ -2026,11 +2439,70 @@ def _check_ranking(names: Sequence[str], port: _Port, reference: Mapping[int, mx
             f"lowest rank correlation: {correlations[lowest]:.6f} ({lowest})\n",
             f"typical rank correlation, the median over the files: {typical:.6f}\n",
         ]
+    return [
+        Check(
+            name=_RANKING_CHECK,
+            quantity=f"{_RANKING_QUANTITY}, of {len(files)}",
+            number=sum(not ranking.same_nearest for ranking in rankings),
+            detail="".join(lines),
+        ),
+        _check_recordings(files, ours, theirs),
+    ]
+
+
+def _check_recordings(
+    files: Sequence[str], ours: Sequence[Sequence[float]], theirs: Sequence[Sequence[float]]
+) -> Check:
+    """Judge the ranking by the recording nearest to each file under the port and the reference.
+
+    The key number is how many files have another recording nearest under the port than
+    under the reference. Files of fewer than two recordings have no other recording to be
+    near to: the check then has no number and no limit, and is not judged.
+
+    Args:
+        files: The names of the files both versions made a vector of.
+        ours: The distance between the port's vectors of every two of those files, as a
+            row for each file.
+        theirs: The same between the reference's vectors.
+    """
+    recordings = dict.fromkeys(map(source_of, files))
+    if len(recordings) < 2:
+        return Check(
+            name=_RECORDINGS_CHECK,
+            quantity=f"{_RECORDINGS_QUANTITY}, of {len(files)}",
+            number=None,
+            detail=_RECORDINGS
+            + f"\nThe files compared are of {len(recordings)} recordings, so nothing is ranked.\n",
+        )
+    nearest = [
+        (
+            file,
+            nearest_recording(theirs[row], files, place=row),
+            nearest_recording(ours[row], files, place=row),
+        )
+        for row, file in enumerate(files)
+    ]
+    differing = [
+        f"{file}: the reference has {of_reference} nearest, and the port {of_port}"
+        for file, of_reference, of_port in nearest
+        if of_reference != of_port
+    ]
+    detail = "".join(
+        [
+            _RECORDINGS,
+            "\n",
+            f"files: {len(files)}, of {len(recordings)} recordings\n",
+            f"files with the same recording nearest in both versions: "
+            f"{len(files) - len(differing)} of {len(files)}\n",
+            _listing("files with another recording nearest", differing),
+        ]
+    )
     return Check(
-        name=_RANKING_CHECK,
-        quantity=f"{_RANKING_QUANTITY}, of {len(files)}",
-        number=sum(not ranking.same_nearest for ranking in rankings),
-        detail="".join(lines),
+        name=_RECORDINGS_CHECK,
+        quantity=f"{_RECORDINGS_QUANTITY}, of {len(files)}",
+        number=len(differing),
+        detail=detail,
+        limit=_RECORDINGS_LIMIT,
     )
 
 
@@ -2043,7 +2515,7 @@ def _check_batches(
     """Compare the embeddings of each file's patches among those of other files with the same alone.
 
     The key number is the largest Euclidean error of a file. It is undefined when no file
-    has patches, and when the error of some file is undefined.
+    has patches, and when the error of some file is undefined or not a number.
     """
     errors = {
         place: relative_error(among_others.embeddings[place], alone)
@@ -2092,7 +2564,9 @@ def _check_batches(
         ),
     ]
     known = {
-        place: error.euclidean for place, error in errors.items() if error.euclidean is not None
+        place: error.euclidean
+        for place, error in errors.items()
+        if error.euclidean is not None and not math.isnan(error.euclidean)
     }
     if known and len(known) == len(errors):
         worst = max(known, key=known.__getitem__)
@@ -2107,7 +2581,13 @@ def _check_batches(
         quantity = f"{_BATCHES_QUANTITY} (not every file has one)"
 
     lines += ["\n", *_pipeline_lines(names, port, among_others.embeddings, method)]
-    return Check(name=_BATCHES_CHECK, quantity=quantity, number=number, detail="".join(lines))
+    return Check(
+        name=_BATCHES_CHECK,
+        quantity=quantity,
+        number=number,
+        detail="".join(lines),
+        limit=_BATCHES_LIMIT,
+    )
 
 
 def _pipeline_lines(
@@ -2148,19 +2628,29 @@ def _pipeline_lines(
 
 
 def _check_determinism(names: Sequence[str], port: _Port) -> Check:
-    """Compare the vectors of two runs of the pipeline over the same files, bit for bit.
+    """Compare the vectors of two runs of the pipeline over the same files.
 
-    The key number is how many files have not the same vector from both runs. A file that
-    only one of the runs made a vector of is among them.
+    The key number is the largest Euclidean error of the vector of a file from the second
+    run against its vector from the first. It is undefined when no run made a vector, and
+    when only one of the runs made a vector of some file, which what it measures then
+    names. How many files have the same bits from both runs is in the section, and is not
+    judged.
     """
     both = sorted(port.vectors.keys() & port.again.keys())
     one_only = sorted(port.vectors.keys() ^ port.again.keys())
     differing = [place for place in both if not _same_bits(port.vectors[place], port.again[place])]
+    errors: dict[str, float | None] = {
+        names[place]: relative_error(port.again[place], port.vectors[place]).euclidean
+        for place in both
+    }
+    errors |= {names[place]: None for place in one_only}
+    number, which = worst_of(errors)
     lines = [
         _DETERMINISM,
         "\n",
         f"Each run has {_WORKERS} threads that decode.\n",
         f"files with a vector from both runs: {len(both)}\n",
+        f"{_summed_up(group_errors('relative error, Euclidean', errors))}\n",
         f"files whose two vectors are the same bit for bit: {len(both) - len(differing)} of "
         f"{len(both)}\n",
         _listing(
@@ -2180,9 +2670,10 @@ def _check_determinism(names: Sequence[str], port: _Port) -> Check:
     ]
     return Check(
         name=_DETERMINISM_CHECK,
-        quantity=f"{_DETERMINISM_QUANTITY}, of {len(both) + len(one_only)}",
-        number=len(differing) + len(one_only),
+        quantity=f"{_DETERMINISM_QUANTITY} ({which})",
+        number=number,
         detail="".join(lines),
+        limit=_DETERMINISM_LIMIT,
     )
 
 

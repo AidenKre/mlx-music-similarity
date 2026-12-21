@@ -144,6 +144,12 @@ class FfmpegRunner:
 def decode(path: Path, spec: AudioSpec, run: Runner | None = None) -> mx.array:
     """Decode the file at `path` into mono samples at the sample rate of `spec`.
 
+    The channels of the file are mixed without raising the level. A file with two channels
+    gives half their sum. One with more gives ffmpeg's standard downmix, scaled so that its
+    weights add up to 1, and without the low-frequency channel. One with a single channel
+    gives that channel as it is. Left to its own rule for float output, ffmpeg would make the
+    mix louder than the channels and let it go past full scale, so the command tells it not to.
+
     Whatever audio comes out is used, so a damaged file gives the samples that could still be
     decoded, and the exit code of the program is not looked at.
 
@@ -156,7 +162,8 @@ def decode(path: Path, spec: AudioSpec, run: Runner | None = None) -> mx.array:
 
     Returns:
         A one-dimensional float32 array with one value for each sample, where full scale is
-        -1 to 1.
+        -1 to 1. Nothing is clipped, so a file whose own audio goes past full scale gives
+        values outside that range.
 
     Raises:
         FileNotFoundError: If there is nothing at `path`.
@@ -191,6 +198,13 @@ def ffmpeg_command(path: Path, spec: AudioSpec) -> list[str]:
     is one argument however it is spelt. It writes the first audio stream of the file to
     standard output, mixed down to one channel, as raw 32-bit floats in little-endian order.
     Only the sample rate of `spec` is used: the output is mono whatever `spec.channels` is.
+
+    The mix is no louder than the channels it is made from. Two channels give half their sum.
+    More than two give ffmpeg's standard downmix, scaled so that its weights add up to 1, and
+    without the low-frequency channel. One channel is passed through as it is. This is what
+    `-rematrix_maxval` is there for: when the output is floats, ffmpeg would otherwise make
+    the mix louder than the channels, and let it go past full scale. The option works only on
+    the output, so it comes after the input file; in front of it, it is taken and does nothing.
     """
     return [
         _FFMPEG,
@@ -202,6 +216,8 @@ def ffmpeg_command(path: Path, spec: AudioSpec) -> list[str]:
         str(path),
         "-map",
         "0:a:0",
+        "-rematrix_maxval",
+        "1.0",
         "-ac",
         "1",
         "-ar",

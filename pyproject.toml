@@ -32,6 +32,11 @@ verify = [
     "onnx",
     "onnxruntime",
 ]
+benchmark = [
+    "essentia-tensorflow",
+    "numpy",
+    "onnxruntime",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -58,7 +63,7 @@ convention = "google"
 "benchmarks/**" = ["D"]
 
 [tool.mypy]
-files = ["src", "tests"]
+files = ["src", "tests", "benchmarks"]
 # Each test folder may have a conftest.py; this names them apart by their folders.
 mypy_path = ["src"]
 explicit_package_bases = true

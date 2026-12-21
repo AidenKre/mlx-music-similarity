@@ -3,6 +3,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields, replace
+from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
@@ -30,9 +31,15 @@ class Method(ABC):
     `combine`. A track's vector comes from preparing its samples, computing its items in
     batches of any size, alongside the items of any other tracks, and combining its results.
 
-    No job works anything out by itself. Each returns an array that MLX has not evaluated
-    yet and decides nothing from the values of an array, so that the caller chooses where
-    the work is done.
+    `compute` and `combine` work nothing out by themselves. Each returns an array that MLX
+    has not evaluated yet and decides nothing from the values of an array, so that the
+    caller chooses where the work is done.
+
+    `prepare` is held to the same, with one exception, which is for a method that can only
+    tell from the values of the samples whether a track can be analysed. Such a `prepare`
+    may have MLX work out the items it returns together with what it decides from, in a
+    single evaluation at most, on the thread it is called on. The one thing it may decide
+    from values is to turn the track away by raising `AnalysisError`.
 
     Attributes:
         name: The name of the method, the same for every version and setting of it.
@@ -74,7 +81,7 @@ class Method(ABC):
         """
 
     @abstractmethod
-    def compute(self, items: mx.array) -> mx.array:
+    def compute(self, items: mx.array, files: Path | None = None) -> mx.array:
         """Work out the result for each item of a batch.
 
         The result for an item must not depend on the other items of the batch, which may
@@ -82,6 +89,9 @@ class Method(ABC):
 
         Args:
             items: Items made by `prepare`, one after another along the first axis.
+            files: The folder that holds the files of the method, as the caller checked
+                it. When it is None, the method finds the folder itself, at the call. A
+                method that needs no files does not look at it.
 
         Returns:
             One result for each item, in the order of the items, along the first axis.

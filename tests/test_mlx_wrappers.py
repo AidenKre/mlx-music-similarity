@@ -4,9 +4,11 @@ import struct
 from pathlib import Path
 
 import mlx.core as mx
+import mlx.nn as nn
 import pytest
 
 from mlx_music_similarity._mlx import (
+    flattened_parameters,
     float32_from_bytes,
     load_safetensors,
     to_float,
@@ -17,6 +19,15 @@ from mlx_music_similarity._mlx import (
 # Every value used here is exactly representable in float32, so this only allows for rounding
 # in the comparison itself.
 TOLERANCE = 1e-6
+
+
+class Nested(nn.Module):
+    """A module with a layer of its own and a list of one more, which has no bias."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.first = nn.Linear(2, 3)
+        self.rest = [nn.Linear(3, 1, bias=False)]
 
 
 def test_float32_array_is_built_from_little_endian_bytes() -> None:
@@ -75,6 +86,21 @@ def test_safetensors_file_loads_as_arrays_and_metadata_strings(tmp_path: Path) -
     assert arrays["vector"].dtype == mx.float32
     assert arrays["vector"].tolist() == pytest.approx([1.0, 2.0, 3.0], abs=TOLERANCE)
     assert metadata == {"k": "v"}
+
+
+def test_parameters_of_a_module_are_listed_under_their_full_names() -> None:
+    module = Nested()
+
+    parameters = flattened_parameters(module)
+
+    # A full name is the way to the array from the module: the name of each attribute on
+    # the way, and for a list the place in it, counted from 0. They come in the order in
+    # which the module was given them.
+    assert [name for name, _ in parameters] == ["first.weight", "first.bias", "rest.0.weight"]
+    assert [array.shape for _, array in parameters] == [(3, 2), (3,), (1, 3)]
+    # The arrays are those the module holds, not copies of them.
+    assert parameters[0][1] is module.first.weight
+    assert parameters[2][1] is module.rest[0].weight
 
 
 def test_safetensors_file_is_given_as_its_arrays_and_its_metadata_by_name(tmp_path: Path) -> None:

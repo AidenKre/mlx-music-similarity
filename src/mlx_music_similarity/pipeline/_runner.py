@@ -281,11 +281,8 @@ class _Decoders[T]:
             items = self._method.prepare(samples)
             if items.shape[0] == 0:
                 raise AnalysisError(f"{path} is too short to analyse")
-            # The items have to hold their values before they leave this thread: MLX cannot
-            # work out on one thread what was set up on another. For most methods this is
-            # the one evaluation of the track on this thread. A method whose prepare step had
-            # to look at values has made that one evaluation itself, and its items hold
-            # their values already, so that asking again here costs nothing.
+            # The items must hold their values before they leave this thread: MLX cannot work
+            # out on one thread what was set up on another. If they do already, this is free.
             mx.eval(items)
         return items
 

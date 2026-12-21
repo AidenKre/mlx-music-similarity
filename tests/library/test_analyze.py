@@ -29,6 +29,7 @@ from mlx_music_similarity import (
     NotAnalyzedError,
 )
 from mlx_music_similarity.methods._base import DEFAULT_METHOD_NAME, Method
+from mlx_music_similarity.pipeline._runner import analyze_tracks
 
 # The types of the helpers that the conftest files hand out.
 type FakeMethod = Callable[..., Method]
@@ -423,6 +424,22 @@ def test_bool_is_not_accepted_as_workers(keys: list[str], method: Method) -> Non
         lib.analyze(workers=workers, method=method)
 
 
+def test_four_tracks_are_decoded_at_a_time_when_workers_is_left_out(
+    decode_as: DecodeAs, method: Method, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lib = library_with("a")
+    decode_as({"a.flac": QUERY})
+    asked_for: list[int] = []
+
+    def note_the_workers(tracks: Any, chosen: Any, workers: int, *args: Any, **kwargs: Any) -> Any:
+        asked_for.append(workers)
+        return analyze_tracks(tracks, chosen, workers, *args, **kwargs)
+
+    monkeypatch.setattr("mlx_music_similarity.library._library.analyze_tracks", note_the_workers)
+    lib.analyze(method=method)
+    assert asked_for == [4]
+
+
 @STATES
 @pytest.mark.parametrize(
     "method", [3, 1.5, b"fake", ["fake"]], ids=["int", "float", "bytes", "list"]
@@ -600,7 +617,7 @@ def test_similar_does_not_find_a_track_that_failed(
 def test_track_that_failed_cannot_be_asked_about(decode_as: DecodeAs, method: Method) -> None:
     lib = library_with("query", "near")
     decode_as({"query.flac": QUERY, "near.flac": AudioDecodeError("near.flac is not audio")})
-    lib.analyze(method=method)
+    lib.analyze(method=method, workers=1)
     with pytest.raises(NotAnalyzedError):
         lib.similar("near")
 
@@ -656,7 +673,7 @@ def test_error_that_cuts_an_analysis_short_is_raised_as_it_is(
     error = kind("the batch could not be computed")
     lib, method = fail_the_second_batch(error)
     with pytest.raises(kind) as raised:
-        lib.analyze(method=method)
+        lib.analyze(method=method, workers=1)
     assert raised.value is error
 
 
@@ -668,7 +685,7 @@ def test_tracks_finished_before_an_analysis_was_cut_short_can_be_searched(
 ) -> None:
     lib, method = fail_the_second_batch(kind("the batch could not be computed"))
     with pytest.raises(kind):
-        lib.analyze(method=method)
+        lib.analyze(method=method, workers=1)
     check_matches(lib.similar("query"), ["near"], [0.96])
 
 
@@ -678,7 +695,7 @@ def test_tracks_not_finished_when_an_analysis_was_cut_short_are_pending(
 ) -> None:
     lib, method = fail_the_second_batch(kind("the batch could not be computed"))
     with pytest.raises(kind):
-        lib.analyze(method=method)
+        lib.analyze(method=method, workers=1)
     assert list(lib.pending()) == ["far", "last"]
 
 
@@ -690,7 +707,7 @@ def test_library_is_left_valid_when_an_analysis_is_cut_short(
 ) -> None:
     lib, method = fail_the_second_batch(kind("the batch could not be computed"))
     with pytest.raises(kind):
-        lib.analyze(method=method)
+        lib.analyze(method=method, workers=1)
     check_bookkeeping(lib)
 
 
@@ -699,5 +716,49 @@ def test_analysis_that_was_cut_short_is_finished_by_the_next_call(
 ) -> None:
     lib, method = fail_the_second_batch(RuntimeError("the batch could not be computed"))
     with pytest.raises(RuntimeError):
+        lib.analyze(method=method, workers=1)
+    assert lib.analyze(method=method, workers=1).analyzed == ["far", "last"]
+
+
+# MLX's buffer cache. MLX keeps the buffers it has freed and reuses one only for a request of
+# nearly the same size, so tracks of many lengths fill it. A run gives it back when it ends.
+
+
+@pytest.fixture
+def cache_clears(monkeypatch: pytest.MonkeyPatch) -> list[None]:
+    """Write down each time MLX's cache is cleared, and make no real call."""
+    clears: list[None] = []
+    monkeypatch.setattr(mx, "clear_cache", lambda: clears.append(None))
+    return clears
+
+
+def test_the_cache_is_cleared_once_when_an_analysis_ends(
+    decode_as: DecodeAs, method: Method, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lib = library_with("a", "b")
+    decode_as({"a.flac": QUERY, "b.flac": NEAR})
+    pending_at_each_clear: list[int] = []
+    monkeypatch.setattr(mx, "clear_cache", lambda: pending_at_each_clear.append(len(lib.pending())))
+    lib.analyze(method=method)
+    assert pending_at_each_clear == [0]
+
+
+@STOPPERS
+def test_the_cache_is_cleared_when_an_analysis_is_cut_short(
+    cache_clears: list[None], fail_the_second_batch: FailTheSecondBatch, kind: type[BaseException]
+) -> None:
+    lib, method = fail_the_second_batch(kind("the batch could not be computed"))
+    with pytest.raises(kind):
         lib.analyze(method=method)
-    assert lib.analyze(method=method).analyzed == ["far", "last"]
+    assert len(cache_clears) == 1
+
+
+def test_the_cache_is_not_cleared_when_nothing_is_pending(
+    cache_clears: list[None], decode_as: DecodeAs, method: Method
+) -> None:
+    lib = library_with("a")
+    decode_as({"a.flac": QUERY})
+    lib.analyze(method=method)
+    cache_clears.clear()
+    lib.analyze(method=method)
+    assert cache_clears == []

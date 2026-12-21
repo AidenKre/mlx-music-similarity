@@ -26,6 +26,12 @@ dev = [
     "pytest>=9.2.0",
     "ruff>=0.17.6",
 ]
+verify = [
+    "essentia-tensorflow",
+    "numpy",
+    "onnx",
+    "onnxruntime",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

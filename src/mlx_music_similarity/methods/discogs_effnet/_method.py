@@ -49,8 +49,10 @@ _PATCH_STEP = 62
 # scale is 1, so this is 80 decibels below it.
 _SILENCE_PEAK = 0.0001
 
-# How many patches the network is given at once. This is a provisional number: the right
-# one has to be found by measuring.
+# How many patches the network is given at once. Sizes from 16 to 1024 were measured with
+# the real network: it is fastest at 64 and within a few percent of that up to about 256,
+# slower below 64 and at 1024, and the memory it holds grows with the size. So this is the
+# smallest size that runs at full speed.
 _BATCH_SIZE = 64
 
 # Made once, here, and not for every track. It holds its values from the start, so the

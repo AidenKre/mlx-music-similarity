@@ -9,6 +9,7 @@ method can be made again at another version without handing the version to its c
 import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
@@ -49,8 +50,8 @@ class FixedMethod(Method):
         """Take every sample as an item of its own."""
         return samples.reshape(-1, 1)
 
-    def compute(self, items: mx.array) -> mx.array:
-        """Multiply every value by `weight`."""
+    def compute(self, items: mx.array, files: Path | None = None) -> mx.array:
+        """Multiply every value by `weight`. No file is needed for that, so `files` is ignored."""
         return items * self.weight
 
     def combine(self, results: mx.array) -> mx.array:

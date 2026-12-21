@@ -9,7 +9,8 @@ The helpers come in five groups, in this order:
   a temporary folder of its own. So the tests and the builders write their paths relative
   to it.
 - Stand-ins, which replace something the library relies on, so that no test depends on
-  file modes, on a write that really fails, or on a program that decodes audio.
+  file modes or on a write that really fails. The stand-in for decoding audio is with the
+  helpers shared by all the tests.
 - Builders, which make a library or give its tracks vectors.
 - Readers, which return what a library, a report or a search result holds.
 - Checks, which assert something about a library or a search result.
@@ -23,9 +24,7 @@ import pytest
 
 from mlx_music_similarity import AddReport, Library, Match, SetPathsReport
 from mlx_music_similarity._mlx import load_safetensors
-from mlx_music_similarity.audio._spec import AudioSpec
 from mlx_music_similarity.library._tracks import TrackState
-from mlx_music_similarity.pipeline._runner import Decoder
 
 # A score is worked out in float32, whose rounding is more than ten times finer than this.
 TOLERANCE = 1e-6
@@ -71,60 +70,6 @@ def cut_the_write_short(monkeypatch: pytest.MonkeyPatch) -> None:
         raise OSError("the write was cut short")
 
     monkeypatch.setattr(mx, "save_safetensors", fail)
-
-
-class StandInDecoder:
-    """A stand-in for decoding with ffmpeg, which gives each file what a test chose for it.
-
-    Attributes:
-        decoded: The path of each call, added as the call is made.
-    """
-
-    def __init__(self, outcomes: Mapping[str, list[float] | Exception]) -> None:
-        self._outcomes = dict(outcomes)
-        self.decoded: list[Path] = []
-
-    def __call__(self, path: Path, spec: AudioSpec) -> mx.array:
-        """Return the samples chosen for the file at `path`, or raise the error chosen for it."""
-        self.decoded.append(path)
-        outcome = self._outcomes[path.name]
-        if isinstance(outcome, Exception):
-            raise outcome
-        return mx.array(outcome)
-
-    def stop(self) -> None:
-        """Do nothing. A call here is over in a moment, so there is none to end."""
-
-
-@pytest.fixture
-def decode_as(
-    monkeypatch: pytest.MonkeyPatch, put_ffmpeg_at: Callable[[str | None], None]
-) -> Callable[[Mapping[str, list[float] | Exception]], list[Path]]:
-    """Give a function that puts a stand-in where the library has its tracks decoded.
-
-    It takes what decoding gives for each file, under the name of the file without its
-    folder: the samples of the track, or the error to raise for it. From then on, until the
-    test ends, an analysis starts no program. Each track gets what was chosen for its file,
-    and a file that was not named ends the analysis with a `KeyError`. Calling the function
-    again puts a new stand-in in place of the last.
-
-    It returns a list that the path of a track is added to each time the stand-in is asked
-    to decode it, so that a test can see which tracks were decoded, and from where. With one
-    worker the paths are in the order the tracks were decoded in.
-
-    An analysis looks for ffmpeg before it decodes anything, so the function also makes
-    ffmpeg count as installed. A test that wants it missing says so with `put_ffmpeg_at`
-    after calling this.
-    """
-
-    def decode_as(outcomes: Mapping[str, list[float] | Exception]) -> list[Path]:
-        decoder = StandInDecoder(outcomes)
-        stand_in: Decoder = decoder
-        monkeypatch.setattr("mlx_music_similarity.library._library._decoder", stand_in)
-        put_ffmpeg_at("/stand-in/bin/ffmpeg")
-        return decoder.decoded
-
-    return decode_as
 
 
 # Builders.

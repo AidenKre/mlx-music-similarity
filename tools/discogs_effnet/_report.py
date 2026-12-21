@@ -11,7 +11,7 @@ from datetime import datetime
 
 import mlx.core as mx
 
-from mlx_music_similarity._mlx import to_float
+from mlx_music_similarity._mlx import to_float, to_list
 
 _TITLE = "Verification of the Discogs-EffNet port"
 
@@ -20,6 +20,13 @@ _UNDEFINED = "undefined"
 
 # What keeps one column of a table from the next.
 _GAP = "  "
+
+# The two rows of headings of the table of the parts of the network. Each of the last four
+# headings of the first row stands over two columns.
+_PART_HEADINGS = (
+    ("part", "shape", "shapes", "isolated", "", "cumulative", "", "reference", "", "port", ""),
+    ("", "", "match", *("Euclidean", "maximum") * 2, *("mean", "spread") * 2),
+)
 
 
 @dataclass(frozen=True)
@@ -171,6 +178,49 @@ class Closest:
     largest_difference: float
 
 
+@dataclass(frozen=True)
+class Statistics:
+    """Two numbers that sum up the values of an array, whatever its shape.
+
+    Attributes:
+        mean: The sum of the values over how many there are.
+        spread: The standard deviation of the values: the square root of the mean of the
+            squares of their distances from the mean.
+    """
+
+    mean: float
+    spread: float
+
+
+@dataclass(frozen=True)
+class PartComparison:
+    """How the port compares with the reference at the output of one part of the network.
+
+    The part is tried in two ways. By itself, it is given what the reference gave the same
+    part, so that nothing but the part can make its output differ. In the chain, it is
+    given what the parts of the port before it made of the same patches.
+
+    Attributes:
+        name: The name of the part, such as "stem".
+        shape: The shape of the output of the reference, in the layout of the port.
+        shapes_match: Whether the output of the part by itself has that shape.
+        isolated: The error of the output of the part by itself, or `None` when it was not
+            compared because its shape is not that of the reference.
+        cumulative: The error of the output of the part in the chain, or `None` in the same
+            case.
+        reference: The statistics of the output of the reference.
+        port: The statistics of the output of the part by itself.
+    """
+
+    name: str
+    shape: tuple[int, ...]
+    shapes_match: bool
+    isolated: RelativeError | None
+    cumulative: RelativeError | None
+    reference: Statistics
+    port: Statistics
+
+
 def relative_error(values: mx.array, reference: mx.array) -> RelativeError:
     """Measure how far `values` is from `reference`, over all their values at once.
 
@@ -205,6 +255,75 @@ def relative_error(values: mx.array, reference: mx.array) -> RelativeError:
     # the squares of very small or very large values stay within float32.
     sizes = _size(difference / largest_difference) / _size(reference / largest_reference)
     return RelativeError(euclidean=maximum * to_float(sizes), maximum=maximum)
+
+
+def worst_place(values: mx.array, reference: mx.array) -> tuple[int, ...]:
+    """Find the place where `values` is furthest from `reference`, whatever the sign.
+
+    Where the two are equally far apart at several places, the result is the first of them
+    in the order in which the last axis runs fastest. This evaluates the arrays.
+
+    Args:
+        values: The array to judge, with at least one value.
+        reference: The array it should be equal to, of the same shape.
+
+    Returns:
+        The position of the place along each axis, counted from 0.
+
+    Raises:
+        ValueError: If the two arrays have different shapes.
+    """
+    _refuse_different_shapes(values, reference)
+    differences = mx.abs(values - reference).flatten()
+    # Every place has its number in the order of the flattened array, and a place that is
+    # not the furthest is given a number past the last, so the smallest is the first of the
+    # furthest.
+    numbers = mx.where(
+        differences == mx.max(differences), mx.arange(differences.size), differences.size
+    )
+    number = to_list(mx.min(numbers, keepdims=True), int)[0]
+    place = []
+    for size in reversed(values.shape):
+        number, position = divmod(number, size)
+        place.append(position)
+    return tuple(reversed(place))
+
+
+def statistics(array: mx.array) -> Statistics:
+    """Give the mean and the spread of every value of `array`, taken over all its axes.
+
+    Both are worked out in the element type of the array. This evaluates the array.
+
+    Args:
+        array: A floating-point array with at least one value.
+    """
+    return Statistics(mean=to_float(mx.mean(array)), spread=to_float(mx.std(array)))
+
+
+def cosine_distances(values: mx.array, reference: mx.array) -> mx.array:
+    """Give, for each row, 1 less the cosine of the angle between it and its row of `reference`.
+
+    So rows in the same direction are 0 apart, rows at right angles 1 and rows in opposite
+    directions 2, whatever their lengths. The distance is worked out as half the square of
+    the distance between the two rows once each is brought to a length of 1. That keeps the
+    digits of a distance far smaller than the step of float32 at 1, which taking the cosine
+    from 1 would lose. A row of zeros has no direction, and its distance is not a number.
+
+    Nothing is evaluated here: the result is worked out when the caller asks for it.
+
+    Args:
+        values: A floating-point array of shape (rows, size).
+        reference: A floating-point array of the same shape.
+
+    Returns:
+        An array of shape (rows,).
+
+    Raises:
+        ValueError: If the two arrays have different shapes.
+    """
+    _refuse_different_shapes(values, reference)
+    apart = _unit_rows(values) - _unit_rows(reference)
+    return mx.sum(mx.square(apart), axis=1) / 2
 
 
 def match_arrays(originals: Mapping[str, mx.array], copies: Mapping[str, mx.array]) -> Matching:
@@ -315,6 +434,33 @@ def format_inputs(inputs: Sequence[InputFile]) -> str:
     )
 
 
+def format_parts(parts: Sequence[PartComparison]) -> str:
+    """Lay out the parts of the network as a table, one row for each under two of headings.
+
+    A row gives the shape of the output of the reference and whether the port has it, the
+    two errors of the part by itself and then in the chain, and the mean and the spread of
+    the output of the reference and then of the port. An error that was not worked out is
+    printed as "not compared".
+    """
+    return _table(
+        [
+            *_PART_HEADINGS,
+            *(
+                (
+                    part.name,
+                    str(part.shape),
+                    "yes" if part.shapes_match else "no",
+                    *_error_cells(part.isolated),
+                    *_error_cells(part.cumulative),
+                    *map(format_number, (part.reference.mean, part.reference.spread)),
+                    *map(format_number, (part.port.mean, part.port.spread)),
+                )
+                for part in parts
+            ),
+        ]
+    )
+
+
 def format_summary(checks: Sequence[Check]) -> str:
     """Give one line for each check: its name, what its key number measures, and the number.
 
@@ -352,6 +498,27 @@ def _alike(arrays: Mapping[str, mx.array]) -> dict[tuple[object, ...], list[str]
         contents = (array.shape, array.dtype, bytes(memoryview(array)))
         alike.setdefault(contents, []).append(name)
     return alike
+
+
+def _refuse_different_shapes(values: mx.array, reference: mx.array) -> None:
+    """Raise for two arrays of different shapes, which MLX would stretch to fit each other."""
+    if values.shape != reference.shape:
+        raise ValueError(
+            f"arrays of different shapes cannot be compared: the values have shape "
+            f"{values.shape} and the reference has shape {reference.shape}"
+        )
+
+
+def _unit_rows(rows: mx.array) -> mx.array:
+    """Give each row of `rows` divided by its length, so that its length is 1."""
+    return rows / mx.sqrt(mx.sum(mx.square(rows), axis=1, keepdims=True))
+
+
+def _error_cells(error: RelativeError | None) -> tuple[str, str]:
+    """Give an error as its two cells of a table: the Euclidean one and the maximum."""
+    if error is None:
+        return ("not compared", "not compared")
+    return (format_number(error.euclidean), format_number(error.maximum))
 
 
 def _size(array: mx.array) -> mx.array:

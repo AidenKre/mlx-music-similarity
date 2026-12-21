@@ -8,6 +8,7 @@ piece of the report is made from values the test states, with no clock, no insta
 and no file.
 """
 
+import math
 import re
 from datetime import datetime, timedelta, timezone
 
@@ -19,15 +20,22 @@ from tools.discogs_effnet._report import (
     Header,
     InputFile,
     ModelFile,
+    PartComparison,
+    RelativeError,
+    Statistics,
     Tie,
     closest_array,
+    cosine_distances,
     format_header,
     format_inputs,
     format_number,
+    format_parts,
     format_report,
     format_summary,
     match_arrays,
     relative_error,
+    statistics,
+    worst_place,
 )
 
 # The errors are worked out in float32, whose rounding is finer than this for ratios of
@@ -76,6 +84,27 @@ INPUTS = [
         sample_rate=48000,
         channels=1,
         duration=181.4567,
+    ),
+]
+
+PARTS = [
+    PartComparison(
+        name="stem",
+        shape=(2, 64, 48, 32),
+        shapes_match=True,
+        isolated=RelativeError(euclidean=1e-07, maximum=2e-07),
+        cumulative=RelativeError(euclidean=3e-07, maximum=4e-07),
+        reference=Statistics(mean=0.5, spread=1.5),
+        port=Statistics(mean=-0.25, spread=2.5),
+    ),
+    PartComparison(
+        name="block 0",
+        shape=(2, 64, 48, 16),
+        shapes_match=True,
+        isolated=RelativeError(euclidean=5e-07, maximum=6e-07),
+        cumulative=RelativeError(euclidean=7e-07, maximum=8e-07),
+        reference=Statistics(mean=0.125, spread=3.5),
+        port=Statistics(mean=0.375, spread=4.5),
     ),
 ]
 
@@ -350,6 +379,114 @@ def test_first_candidate_given_is_the_closest_among_those_equally_close() -> Non
     assert closest.name == "above"
 
 
+# The place where two arrays differ most.
+
+
+def test_worst_place_is_where_the_two_arrays_differ_most() -> None:
+    values = mx.array([1.0, 2.5, 3.0, 4.25])
+    reference = mx.array([1.0, 2.0, 3.0, 4.0])
+
+    assert worst_place(values, reference) == (1,)
+
+
+def test_worst_place_has_a_position_along_every_axis() -> None:
+    reference = mx.zeros((2, 3, 4))
+    # The one value that differs is the last but two of the 24: the second of the first
+    # axis, the third of the second and the second of the last, counting each from 1.
+    values = (mx.arange(24) == 21).astype(mx.float32).reshape(2, 3, 4)
+
+    assert worst_place(values, reference) == (1, 2, 1)
+
+
+def test_worst_place_goes_by_the_difference_without_its_sign() -> None:
+    values = mx.array([[1.0, 2.0], [-3.0, 0.5]])
+    reference = mx.zeros((2, 2))
+
+    assert worst_place(values, reference) == (1, 0)
+
+
+def test_worst_place_is_the_first_of_the_places_that_differ_equally() -> None:
+    # The places are taken a row at a time, so (0, 2) comes before (1, 0).
+    values = mx.array([[0.0, 0.0, 2.0], [2.0, 0.0, 2.0]])
+    reference = mx.zeros((2, 3))
+
+    assert worst_place(values, reference) == (0, 2)
+
+
+def test_worst_place_of_arrays_of_different_shapes_is_refused() -> None:
+    with pytest.raises(ValueError, match=r"\(2, 3\).*\(3,\)"):
+        worst_place(mx.zeros((2, 3)), mx.ones((3,)))
+
+
+# The mean and the spread of an array.
+
+
+def test_mean_is_taken_over_every_value_of_the_array() -> None:
+    assert statistics(mx.array([[1.0, 2.0], [3.0, 6.0]])).mean == pytest.approx(3.0, abs=TOLERANCE)
+
+
+def test_spread_is_the_standard_deviation_of_every_value_of_the_array() -> None:
+    # The values are 1.5 and 0.5 away from their mean of 2.5, twice each, and the mean of
+    # the squares of those is 1.25.
+    spread = statistics(mx.array([[1.0, 2.0], [3.0, 4.0]])).spread
+
+    assert spread == pytest.approx(math.sqrt(1.25), abs=TOLERANCE)
+
+
+def test_values_that_are_all_the_same_have_no_spread() -> None:
+    assert statistics(mx.full((2, 3), 7.0)).spread == pytest.approx(0.0, abs=TOLERANCE)
+
+
+# How far apart the directions of two rows are.
+
+
+def test_cosine_distance_of_rows_in_the_same_direction_is_zero() -> None:
+    distances = cosine_distances(mx.array([[3.0, 4.0]]), mx.array([[6.0, 8.0]]))
+
+    assert distances.tolist() == pytest.approx([0.0], abs=TOLERANCE)
+
+
+def test_cosine_distance_of_rows_at_right_angles_is_one() -> None:
+    distances = cosine_distances(mx.array([[3.0, 4.0]]), mx.array([[-4.0, 3.0]]))
+
+    assert distances.tolist() == pytest.approx([1.0], abs=TOLERANCE)
+
+
+def test_cosine_distance_of_rows_in_opposite_directions_is_two() -> None:
+    distances = cosine_distances(mx.array([[3.0, 4.0]]), mx.array([[-3.0, -4.0]]))
+
+    assert distances.tolist() == pytest.approx([2.0], abs=TOLERANCE)
+
+
+def test_cosine_distance_is_given_for_each_row_with_its_row_of_the_reference() -> None:
+    values = mx.array([[1.0, 0.0], [1.0, 0.0], [1.0, 0.0]])
+    reference = mx.array([[2.0, 0.0], [0.0, 2.0], [-2.0, 0.0]])
+
+    distances = cosine_distances(values, reference)
+
+    assert distances.tolist() == pytest.approx([0.0, 1.0, 2.0], abs=TOLERANCE)
+
+
+def test_cosine_distance_of_rows_that_nearly_agree_is_not_lost_to_rounding() -> None:
+    # The cosine of the angle between these is 1 / sqrt(1 + 1e-8), which is 5e-9 below 1.
+    # That is less than the step of float32 at 1, so one less the cosine, worked out in
+    # float32, would be 0 or a whole step.
+    distances = cosine_distances(mx.array([[1.0, 1e-4]]), mx.array([[1.0, 0.0]]))
+
+    assert distances.tolist() == pytest.approx([5e-9], rel=1e-3)
+
+
+def test_cosine_distance_of_a_row_of_zeros_is_not_a_number() -> None:
+    distances = cosine_distances(mx.array([[0.0, 0.0]]), mx.array([[1.0, 0.0]]))
+
+    assert distances.tolist() == pytest.approx([math.nan], nan_ok=True)
+
+
+def test_cosine_distances_of_arrays_of_different_shapes_are_refused() -> None:
+    with pytest.raises(ValueError, match=r"\(2, 3\).*\(3,\)"):
+        cosine_distances(mx.zeros((2, 3)), mx.ones((3,)))
+
+
 # Numbers as the report prints them.
 
 
@@ -415,6 +552,83 @@ def test_inputs_table_starts_each_column_at_the_same_place_in_every_row() -> Non
 
     assert headings.index("SHA-256") == first.index("12" * 32) == second.index("34" * 32)
     assert headings.index("duration") == first.index("3.000 s") == second.index("181.457 s")
+
+
+# The table of the parts of the network.
+
+
+def test_parts_table_has_a_row_for_each_part_under_two_rows_of_headings() -> None:
+    assert cells(format_parts(PARTS)) == [
+        ["part", "shape", "shapes", "isolated", "cumulative", "reference", "port"],
+        ["", "match", "Euclidean", "maximum", "Euclidean", "maximum"] + ["mean", "spread"] * 2,
+        [
+            "stem",
+            "(2, 64, 48, 32)",
+            "yes",
+            "1.000e-07",
+            "2.000e-07",
+            "3.000e-07",
+            "4.000e-07",
+            "5.000e-01",
+            "1.500e+00",
+            "-2.500e-01",
+            "2.500e+00",
+        ],
+        [
+            "block 0",
+            "(2, 64, 48, 16)",
+            "yes",
+            "5.000e-07",
+            "6.000e-07",
+            "7.000e-07",
+            "8.000e-07",
+            "1.250e-01",
+            "3.500e+00",
+            "3.750e-01",
+            "4.500e+00",
+        ],
+    ]
+
+
+def test_parts_table_starts_each_column_at_the_same_place_in_every_row() -> None:
+    over, under, stem, block = format_parts(PARTS).splitlines()
+
+    assert over.index("shapes") == under.index("match") == stem.index("yes")
+    assert over.index("isolated") == under.index("Euclidean") == block.index("5.000e-07")
+    assert over.index("port") == under.rindex("mean") == stem.index("-2.500e-01")
+
+
+def test_parts_table_says_so_when_a_part_was_not_compared_for_its_shape() -> None:
+    part = PartComparison(
+        name="head",
+        shape=(2, 4, 3, 1280),
+        shapes_match=False,
+        isolated=None,
+        cumulative=None,
+        reference=Statistics(mean=0.5, spread=1.5),
+        port=Statistics(mean=0.25, spread=2.5),
+    )
+
+    assert cells(format_parts([part]))[2][2:7] == ["no", *["not compared"] * 4]
+
+
+def test_parts_table_prints_an_error_that_is_undefined_as_the_word() -> None:
+    part = PartComparison(
+        name="head",
+        shape=(2, 4, 3, 1280),
+        shapes_match=True,
+        isolated=RelativeError(euclidean=None, maximum=None),
+        cumulative=RelativeError(euclidean=1e-07, maximum=2e-07),
+        reference=Statistics(mean=0.0, spread=0.0),
+        port=Statistics(mean=0.25, spread=2.5),
+    )
+
+    assert cells(format_parts([part]))[2][3:7] == [
+        "undefined",
+        "undefined",
+        "1.000e-07",
+        "2.000e-07",
+    ]
 
 
 # The summary.

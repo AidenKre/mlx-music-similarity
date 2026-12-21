@@ -4,24 +4,31 @@ This is run by hand, in an environment that has the `verify` dependency group as
 the package:
 
     uv run --group verify python tools/discogs_effnet/verify_port.py \
-        --weights WEIGHTS.safetensors --onnx MODEL.onnx AUDIO [AUDIO ...]
+        --weights WEIGHTS.safetensors --onnx MODEL.onnx --original MODEL.pb AUDIO [AUDIO ...]
 
 It prints a report and saves a copy of it as a text file, in the folder given with
 `--output` or else in a new temporary folder. The report says what it was made with and
 which audio files it used, and then what each check found. The audio is only read: none of
 it goes into the report.
+
+Audio files whose names are the same up to a double underscore, such as `jazz__mono.flac`
+and `jazz__stereo.mp3`, are taken to be forms of one recording. Where a check looks for
+the nearest other recording of a file, it passes over the other forms of the same one.
 """
 
 import argparse
 import hashlib
+import os
 import platform
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from importlib.metadata import version
+from itertools import combinations
 from pathlib import Path
 
 import essentia.standard as es
@@ -32,6 +39,7 @@ import onnxruntime as ort
 from _report import (
     Check,
     ErrorGroup,
+    FormComparison,
     Header,
     InputFile,
     ModelFile,
@@ -39,21 +47,28 @@ from _report import (
     RelativeError,
     SampleComparison,
     SpectrogramComparison,
+    VectorComparison,
     closest_array,
     compare_bands,
+    compare_rankings,
     compare_samples,
     cosine_distances,
     format_bands,
+    format_forms,
     format_groups,
     format_number,
     format_parts,
     format_report,
     format_samples,
     format_spectrograms,
+    format_vectors,
     group_errors,
     match_arrays,
+    nearest_first,
+    pairwise_cosine_distances,
     relative_error,
     shared_frames,
+    source_of,
     statistics,
     worst_place,
 )
@@ -61,7 +76,9 @@ from onnx import numpy_helper
 
 from mlx_music_similarity._files import check_file
 from mlx_music_similarity._mlx import flattened_parameters, load_safetensors, to_float, to_list
-from mlx_music_similarity.audio._ffmpeg import decode, ffmpeg_command, find_ffmpeg
+from mlx_music_similarity.assets._cache import _OVERRIDE, method_folder
+from mlx_music_similarity.audio._ffmpeg import FfmpegRunner, decode, ffmpeg_command, find_ffmpeg
+from mlx_music_similarity.audio._spec import AudioSpec
 from mlx_music_similarity.errors import AnalysisError, MissingDependencyError
 from mlx_music_similarity.methods import DiscogsEffnet
 from mlx_music_similarity.methods.discogs_effnet._method import (
@@ -71,10 +88,11 @@ from mlx_music_similarity.methods.discogs_effnet._method import (
     _PATCH_FRAMES,
     _PATCH_STEP,
 )
-from mlx_music_similarity.methods.discogs_effnet._weights import load_network
+from mlx_music_similarity.methods.discogs_effnet._weights import FILE_NAME, load_network
 from mlx_music_similarity.nn._efficientnet import EfficientNetB0
 from mlx_music_similarity.nn._melspec import log_mel_spectrogram
 from mlx_music_similarity.nn._patches import cut_into_patches
+from mlx_music_similarity.pipeline._runner import Decoder, analyze_tracks
 
 # The name of the saved copy of the report, in the output folder.
 _REPORT_NAME = "verification-report.txt"
@@ -223,6 +241,9 @@ _STRETCH = 65536
 # What stands for the audio file in the command of the port that the report shows.
 _ANY_FILE = Path("AUDIO")
 
+# How a parameter of an Essentia algorithm is shown when it is a string with nothing in it.
+_EMPTY_STRING = '""'
+
 # What the check of the decoding says first: what each side is, and how they are compared.
 _DECODING = (
     "Each audio file is turned into mono samples twice, by the port and by the reference,\n"
@@ -277,6 +298,197 @@ _DECODING = (
     "and the number of channels for the mixing into one. Every file is in one group of each\n"
     "kind. The typical error of a group is the median of the Euclidean errors of its files,\n"
     "and the worst is the largest of them.\n"
+)
+
+# The names of the five checks of the vectors, and what the key number of each measures.
+_VECTORS_CHECK = "vectors, end to end"
+_VECTORS_QUANTITY = (
+    "largest ratio of the port's distance from the reference to the distance of the nearest "
+    "other recording"
+)
+_DISTANCE_CHECK = "vectors, distance from the reference"
+_DISTANCE_QUANTITY = "largest 1 - cosine between the port's vector of a file and the reference's"
+_RANKING_CHECK = "ranking among the files"
+_RANKING_QUANTITY = "files with another file nearest under the port than under the reference"
+_BATCHES_CHECK = "batch independence"
+_BATCHES_QUANTITY = (
+    "largest relative error of the embeddings of a file among those of other files, Euclidean"
+)
+_DETERMINISM_CHECK = "determinism"
+_DETERMINISM_QUANTITY = "files whose vectors of two runs differ in any bit"
+
+# The output of the original model that Essentia's predictor is asked for. The description
+# published with the model gives this one for the embeddings of 1280 values, and the one
+# before it for the probabilities of the 400 styles.
+_ORIGINAL_EMBEDDINGS = "PartitionedCall:1"
+
+# How many threads decode at once in a run of the package's pipeline.
+_WORKERS = 4
+
+# The rule the reference combines the embeddings of a file with, and every rule the method
+# has, each as NumPy has it. They are written out here and not taken from the package, whose
+# own rules make the port's side.
+_REFERENCE_RULE = "mean"
+_NUMPY_RULES: dict[str, Callable[..., np.ndarray]] = {
+    "mean": np.mean,
+    "max": np.max,
+    "median": np.median,
+}
+
+# What may set two forms of one recording apart, and how each is read off a file.
+_FORM_KINDS: dict[str, Callable[[InputFile], object]] = {
+    "codec": lambda file: file.codec,
+    "sample rate": lambda file: file.sample_rate,
+    "channels": lambda file: file.channels,
+}
+
+# What the first check of the vectors says first: what each side is, and what is measured.
+_VECTORS = (
+    "Each audio file is turned into its vector twice, by the port and by the reference, each\n"
+    "by its own means all the way from the file: its own decoding, spectrogram and network,\n"
+    "and its own rule for combining the embeddings of the patches. So whatever the checks\n"
+    "before this one found between the two versions of one step is in these vectors all at\n"
+    "once. This section measures how far apart the vectors are, and judges nothing.\n"
+    "\n"
+    "The port. The `analyze` of the package's library could not be used: until the weights\n"
+    "are published the package pins a placeholder for their hash, so its check of the\n"
+    "weights file accepts no file. The vectors are made by what `analyze` hands its tracks\n"
+    "to, the package's own run over many tracks, given the method as it is made when nothing\n"
+    "is set. That run decodes the files with ffmpeg on threads of their own and has the\n"
+    "method prepare the patches of each. It takes the patches through the network in\n"
+    "batches that are filled without regard to where one file ends and the next begins, each\n"
+    "batch once, and has the method combine the embeddings of each file. The method reads\n"
+    "its weights from its folder of the cache. So for as long as these checks run, the\n"
+    "environment variable that names the cache folder points at a new temporary folder,\n"
+    "which holds nothing but a link to the weights file given to this script, under the\n"
+    "name the method looks for. Nothing of the package is changed. The run is handed a\n"
+    "decoder of this script, which calls the package's own decoding and keeps the samples\n"
+    "it gives, for the checks that need the patches of the files. The second run, in the\n"
+    "check of the determinism, is handed none and decodes as the package does by itself.\n"
+    "\n"
+    "The reference: Essentia's MonoLoader, called as in the check of the decoding, and then\n"
+    "Essentia's TensorflowPredictEffnetDiscogs. Essentia documents it as making predictions\n"
+    "with models of this kind from mono samples at 16 kHz, with TensorflowInputMusiCNN for\n"
+    "the mel-spectrograms, and as giving the values of the output it is asked for. One\n"
+    "predictor is made and used for every file. It is given the file of the original model\n"
+    f"as its graphFilename and {_ORIGINAL_EMBEDDINGS!r} as its output, which is where the\n"
+    "description published with the model has the embeddings. Nothing else is set, and the\n"
+    "parameters it gives are listed below. It is called with the samples of a file and\n"
+    "gives one row for each patch. The vector of the file is the mean of those rows, taken\n"
+    "by NumPy. Every file is compared a second time, against the same made from the loader\n"
+    f"with its {_QUALITY} at {_FAST_QUALITY}, as in the check of the decoding.\n"
+    "\n"
+    "Under 'patches' is how many patches each version made of the file: the rows the\n"
+    "predictor gave, and the patches the method makes of the samples the run decoded.\n"
+    "\n"
+    "A distance between two vectors is 1 less the cosine of the angle between them, which\n"
+    "is what the package ranks tracks by: it is 0 for vectors in one direction, whatever\n"
+    "their lengths. Under '1 - cosine', 'end to end' is the distance between the port's\n"
+    "vector of the file and the reference's. 'same samples' is the distance from the\n"
+    "reference's vector of one more vector: what the preparation, the network and the rule\n"
+    "of the port make of the samples the reference's loader gave, so that the decoding takes\n"
+    "no part in it. The errors are those of the port's vector end to end, relative and taken\n"
+    "over the whole vector. Euclidean: the size of the difference over the size of the\n"
+    "reference. Maximum: the largest difference at one value over the largest value of the\n"
+    "reference.\n"
+    "\n"
+    "What a distance amounts to depends on how far apart recordings are. So each file is set\n"
+    "beside its nearest other recording: among the reference's vectors of the files that are\n"
+    "not forms of the same recording, the one nearest to the reference's vector of the file.\n"
+    "Files are forms of one recording when their names are the same up to the first double\n"
+    "underscore. The ratio is the end-to-end distance over the distance to that nearest\n"
+    "recording. Where it is far below 1, the port is too near the reference to change which\n"
+    "recordings are nearest to the file.\n"
+)
+
+# What the second check of the vectors says first.
+_DISTANCE = (
+    "The vectors are those of the section before this, where the distances of every file\n"
+    "are in the tables. Here they are summed up and set beside other distances, to show\n"
+    "what the distance between the port and the reference comes from and what it is next to.\n"
+    "A distance is 1 less a cosine throughout. Of some distances, the typical one is their\n"
+    "median and the worst the largest.\n"
+)
+
+# What it says before the distances are split by where they come from.
+_ORIGIN = (
+    "Where the distance comes from. The distance from the same samples is what everything\n"
+    "but the decoding leaves between the two: the spectrogram, the network and the rule.\n"
+    "Where it is far below the end-to-end distance of a file, that distance is the work of\n"
+    "the decoding and the resampling.\n"
+)
+
+# What it says before the table of the forms.
+_FORMS = (
+    "Forms of one recording. The reference itself gives one recording another vector for\n"
+    "each form its audio comes in. Below is every pair of files that are forms of one\n"
+    "recording: what sets the two files apart, going by the table of the inputs, the\n"
+    "distance between the reference's two vectors, and beside it the distance of the port\n"
+    "from the reference on each of the two files.\n"
+)
+
+# What it says before the rules.
+_RULES = (
+    "The rules for combining. The method has three, and each is tried in two ways on every\n"
+    "file. First the rule alone: the rule of the port against the rule of that name of\n"
+    "NumPy, both given the same embeddings, which are the port's own of the file. This is a\n"
+    "relative error, taken over the whole vector. Then end to end: the rule of the port on\n"
+    "the port's embeddings against NumPy's on the reference's. The port's embeddings are\n"
+    "those of the patches of the file taken through the network with no patch of another\n"
+    "file, as in the check of the batches below.\n"
+)
+
+# What the check of the ranking says first.
+_RANKING = (
+    "Each version puts the files in an order about every file: the other files from the\n"
+    "nearest to the furthest, by the distance between its own vectors, the port by the\n"
+    "port's and the reference by the reference's. A distance is 1 less the cosine. The\n"
+    "other forms of the recording of a file are among the files about it. The orders of the\n"
+    "two versions about a file are compared in three ways: whether the nearest file is the\n"
+    "same, whether the first three are the same files in the same order, and by the rank\n"
+    "correlation over all the other files. That is Kendall's, in the form called tau-a: of\n"
+    "all the pairs of other files, the share that both versions have in the same order less\n"
+    "the share they have in opposite orders. It is 1 when the two orders are the same.\n"
+    "\n"
+    "With a couple of dozen files this is a smoke test and not a measurement: it would show\n"
+    "a port that orders tracks wrongly, and it says little about how often the nearest\n"
+    "tracks would differ in a library of many.\n"
+)
+
+# What the check of the batches says first.
+_BATCHES = (
+    "The network should give a patch the same embedding whatever else is in its batch. The\n"
+    "patches are real ones: those the method makes of the samples the package decoded of\n"
+    "each file. They are taken through the network of the port twice, in batches of the\n"
+    "size the method declares, each batch once.\n"
+    "\n"
+    "alone: the patches of one file, in their order, with no patch of another file. The\n"
+    "  last batch of a file holds what is left of it.\n"
+    "among others: the patches of all the files in one row, dealt out in turn: the first\n"
+    "  patch of every file, then the second of every file that has one, and so on. So a\n"
+    "  batch holds a few patches of each file, and a patch has those of other files on both\n"
+    "  sides.\n"
+    "An error is that of the embeddings of a file among others against the same alone,\n"
+    "relative and taken over all the embeddings of the file at once. Euclidean: the size of\n"
+    "the difference over the size of the embeddings alone. Maximum: the largest difference\n"
+    "at one value over the largest value alone. The typical error is the median over the\n"
+    "files, and the worst the largest.\n"
+    "\n"
+    "Two things differ between the two ways for a patch: which patches are in its batch, and\n"
+    "for some patches how many. A batch that is not full holds another number of patches:\n"
+    "the last batch of each file alone, and the last of all among others. So the patches are\n"
+    "counted by whether their two batches held as many patches, and in each count by\n"
+    "whether the two embeddings of the patch are the same bit for bit.\n"
+)
+
+# What the check of the determinism says first.
+_DETERMINISM = (
+    "The port's vectors of the checks before this come from one run of the package over the\n"
+    "files. Here the same run is made a second time, with nothing kept from the first: every\n"
+    "file is decoded again, prepared again and taken through the network again. The two\n"
+    "vectors of a file are the same when every bit of one is the bit at its place in the\n"
+    "other. The threads of a run finish their files in whatever order they do, so the\n"
+    "batches of the two runs need not hold the same patches side by side.\n"
 )
 
 
@@ -335,6 +547,90 @@ class _Spectrograms:
     cut_by_method: bool | None
 
 
+@dataclass(frozen=True)
+class _Port:
+    """What the port made of the audio files, each thing by the place of its file.
+
+    Attributes:
+        vectors: The vector the pipeline of the package made of each file it took, in the
+            first of two runs.
+        again: The same from the second run, in which nothing of the first was used.
+        turned_away: A line for each file the first run made no vector of: its name, and why.
+        patches: For each file with a vector, the patches the method makes of the samples
+            the first run decoded.
+        embeddings: What the network makes of those patches when they are taken through it
+            with no patch of another file, as an array of shape (patches, 1280).
+    """
+
+    vectors: Mapping[int, mx.array]
+    again: Mapping[int, mx.array]
+    turned_away: Sequence[str]
+    patches: Mapping[int, mx.array]
+    embeddings: Mapping[int, mx.array]
+
+
+@dataclass(frozen=True)
+class _Loaded:
+    """What came of the audio files loaded by Essentia in one way, by the place of each file.
+
+    Attributes:
+        embeddings: What Essentia's predictor gave for each file: an array with a row for
+            each patch, which has no rows for a file too short for one patch.
+        same_samples: For each file the method takes in this form, the vector the port makes
+            of the samples the loader gave: its preparation, its network and its rule.
+    """
+
+    embeddings: Mapping[int, np.ndarray]
+    same_samples: Mapping[int, mx.array]
+
+    def vectors(self, rule: str) -> dict[int, mx.array]:
+        """Give the reference's vector of each file with a patch, by the rule of that name."""
+        return {
+            place: mx.array(_NUMPY_RULES[rule](made, axis=0))
+            for place, made in self.embeddings.items()
+            if len(made)
+        }
+
+
+@dataclass(frozen=True)
+class _AmongOthers:
+    """What the network made of the patches of all the files taken through it side by side.
+
+    Attributes:
+        embeddings: The embeddings of each file, by its place, as an array of shape
+            (patches, 1280) with the patches of the file in their own order.
+        batch_sizes: For each file, by its place, how many patches the batch of each of its
+            patches held, in the order of its patches.
+    """
+
+    embeddings: Mapping[int, mx.array]
+    batch_sizes: Mapping[int, Sequence[int]]
+
+
+class _KeepingDecoder:
+    """A decoder for a run of the pipeline that decodes as the package does, and keeps the samples.
+
+    It does what the decoder of the package does, with one runner of ffmpeg for all the
+    threads of the run. What it adds is that the samples of each file stay here, under the
+    path of the file, so that a check can look at what the run was given.
+    """
+
+    def __init__(self) -> None:
+        """Make a decoder that has kept nothing and has not been told to stop."""
+        self._run = FfmpegRunner()
+        self.samples: dict[Path, mx.array] = {}
+
+    def __call__(self, path: Path, spec: AudioSpec) -> mx.array:
+        """Decode the file at `path` as the package does, and keep the samples it gives."""
+        samples = decode(path, spec, run=self._run)
+        self.samples[path] = samples
+        return samples
+
+    def stop(self) -> None:
+        """End every ffmpeg process the decoder has running, and let no other start."""
+        self._run.stop()
+
+
 def main(arguments: Sequence[str] | None = None) -> int:
     """Make the report, print it and save it. The result is the exit code of the script."""
     options = _parser().parse_args(arguments)
@@ -357,6 +653,11 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 role="MLX weights", name=options.weights.name, sha256=_sha256(options.weights)
             ),
             ModelFile(role="ONNX model", name=options.onnx.name, sha256=_sha256(options.onnx)),
+            ModelFile(
+                role="original model",
+                name=options.original.name,
+                sha256=_sha256(options.original),
+            ),
         ],
     )
     inputs = [_describe(path) for path in options.audio]
@@ -366,6 +667,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         *_check_network(options.onnx, options.weights, options.audio, method),
         _check_spectrogram(options.audio, method),
         *_check_decoding(options.audio, inputs, method),
+        *_check_vectors(options.original, options.weights, options.audio, inputs, method),
     ]
 
     report = format_report(header, inputs, checks)
@@ -389,6 +691,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--onnx", required=True, type=Path, help="MTG's ONNX file of the model")
     parser.add_argument(
+        "--original",
+        required=True,
+        type=Path,
+        help="MTG's original file of the model, the TensorFlow graph that Essentia runs",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         help="the folder to save the report in (default: a new temporary folder)",
@@ -399,7 +707,7 @@ def _parser() -> argparse.ArgumentParser:
 def _problems(options: argparse.Namespace) -> list[str]:
     """Say what is wrong with the files and the folder named in the arguments, if anything."""
     problems = []
-    for path in [*options.audio, options.weights, options.onnx]:
+    for path in [*options.audio, options.weights, options.onnx, options.original]:
         try:
             check_file(path)
         except OSError as error:
@@ -1179,19 +1487,783 @@ def _check_offsets(compared: Mapping[str, Sequence[SampleComparison]]) -> Check 
     )
 
 
+def _check_vectors(
+    original: Path,
+    weights_file: Path,
+    audio: Sequence[Path],
+    inputs: Sequence[InputFile],
+    method: DiscogsEffnet,
+) -> list[Check]:
+    """Compare the vector the port makes of each audio file with the reference's, end to end.
+
+    Every file goes through the pipeline of the package twice and through Essentia twice,
+    once for each way of loading it, and what they make is used by all five checks that
+    come of this: the vectors set against the distance between recordings, the distance of
+    the port from the reference by itself, the ranking of the files, whether a batch
+    changes an embedding, and whether a second run gives the same vectors.
+    """
+    names = [path.name for path in audio]
+    left_alone = _loader(audio[0], None).paramValue(_QUALITY)
+    # What each way of loading is called, and the quality it is asked for, as in the check
+    # of the decoding. The reference comes first.
+    ways = {
+        f"the reference, MonoLoader with {_QUALITY} left at {left_alone}": None,
+        f"MonoLoader with {_QUALITY} at {_FAST_QUALITY}": _FAST_QUALITY,
+    }
+    predictor = _predictor(original)
+    with _weights_in_place(weights_file, method):
+        port = _run_port(audio, method)
+        loaded = {
+            way: _load_reference(audio, quality, predictor, method) for way, quality in ways.items()
+        }
+        among_others = _embed_among_others(port.patches, method)
+    compared = {way: _compare_vectors(names, port, made) for way, made in loaded.items()}
+    reference = next(iter(loaded.values()))
+    return [
+        _check_ratios(names, port, loaded, compared, predictor, method),
+        _check_distances(inputs, port, loaded, compared),
+        _check_ranking(names, port, reference.vectors(_REFERENCE_RULE)),
+        _check_batches(names, port, among_others, method),
+        _check_determinism(names, port),
+    ]
+
+
+@contextmanager
+def _weights_in_place(weights_file: Path, method: DiscogsEffnet) -> Iterator[None]:
+    """Have the method find a weights file where it looks for its own, until this is left.
+
+    The method reads its weights from its folder of the cache, under one name. So the
+    variable that names the cache folder is set to a new temporary folder, and a link to
+    the file is put in there under that name. On the way out the variable is put back as
+    it was and the folder is removed. The network the method read stays in memory, as the
+    package keeps it.
+    """
+    before = os.environ.get(_OVERRIDE)
+    with tempfile.TemporaryDirectory(prefix="verify-port-cache-") as cache:
+        os.environ[_OVERRIDE] = cache
+        try:
+            place = method_folder(method.name, method.version) / FILE_NAME
+            place.parent.mkdir(parents=True)
+            place.symlink_to(weights_file.resolve())
+            yield
+        finally:
+            if before is None:
+                del os.environ[_OVERRIDE]
+            else:
+                os.environ[_OVERRIDE] = before
+
+
+def _run_port(audio: Sequence[Path], method: DiscogsEffnet) -> _Port:
+    """Make the port's vector of every audio file, twice, and what the checks need besides.
+
+    The first run keeps the samples it decoded. The patches of each file are made of those,
+    so that no file is decoded for them again, and are taken through the network file by
+    file. The second run starts from the files again.
+    """
+    decoder = _KeepingDecoder()
+    vectors, failed = _analyze(audio, method, decoder)
+    again, _failed_again = _analyze(audio, method, None)
+    # A file that has a vector was prepared from these very samples, so it is not turned
+    # away here.
+    patches = {place: method.prepare(decoder.samples[audio[place]]) for place in sorted(vectors)}
+    return _Port(
+        vectors=vectors,
+        again=again,
+        turned_away=[f"{audio[place].name}: {error}" for place, error in sorted(failed.items())],
+        patches=patches,
+        embeddings={place: _embed(method, made) for place, made in patches.items()},
+    )
+
+
+def _analyze(
+    audio: Sequence[Path], method: DiscogsEffnet, decoder: Decoder | None
+) -> tuple[dict[int, mx.array], dict[int, Exception]]:
+    """Run the pipeline of the package over the audio files, each known by its place.
+
+    The result is the vector of each file that got one, and the error of each that did
+    not. Without a decoder the run decodes as the package does when it is given none.
+    """
+    vectors: dict[int, mx.array] = {}
+    failed = analyze_tracks(
+        list(enumerate(audio)), method, _WORKERS, vectors.__setitem__, decode=decoder
+    )
+    return vectors, dict(failed)
+
+
+def _embed(method: DiscogsEffnet, patches: mx.array) -> mx.array:
+    """Take patches through the network of the method, in batches of the size it declares.
+
+    The batches are cut from the patches in their order, and each is worked out by itself
+    before the next, as the pipeline does it. The last one holds what is left.
+    """
+    parts = []
+    for start in range(0, patches.shape[0], method.batch_size):
+        part = method.compute(patches[start : start + method.batch_size])
+        mx.eval(part)
+        parts.append(part)
+    embeddings = mx.concatenate(parts)
+    mx.eval(embeddings)
+    return embeddings
+
+
+def _embed_among_others(patches: Mapping[int, mx.array], method: DiscogsEffnet) -> _AmongOthers:
+    """Take the patches of all the files through the network together, dealt out in turn.
+
+    The patches are put in one row: the first of every file, then the second of every file
+    that has one, and so on. Each file gets its embeddings back with its patches in their
+    own order, and with how many patches the batch of each of them held.
+    """
+    if not patches:
+        return _AmongOthers(embeddings={}, batch_sizes={})
+    longest = max(made.shape[0] for made in patches.values())
+    dealt = [
+        (place, patch)
+        for patch in range(longest)
+        for place, made in patches.items()
+        if patch < made.shape[0]
+    ]
+    # Where the patches of each file start in all the patches laid end to end.
+    starts: dict[int, int] = {}
+    count = 0
+    for place, made in patches.items():
+        starts[place] = count
+        count += made.shape[0]
+    rows = mx.array([starts[place] + patch for place, patch in dealt])
+    embeddings = _embed(method, mx.concatenate(list(patches.values()))[rows])
+    # The rows of the patches of each file among the patches as they were dealt.
+    found: dict[int, list[int]] = {place: [] for place in patches}
+    for row, (place, _patch) in enumerate(dealt):
+        found[place].append(row)
+    sizes = _batch_sizes(len(dealt), method.batch_size)
+    return _AmongOthers(
+        embeddings={place: embeddings[mx.array(rows_of)] for place, rows_of in found.items()},
+        batch_sizes={place: [sizes[row] for row in rows_of] for place, rows_of in found.items()},
+    )
+
+
+def _batch_sizes(count: int, size: int) -> list[int]:
+    """Give, for each of `count` rows cut into batches of `size`, how many rows its batch holds.
+
+    Every batch is full but the last, which holds what is left.
+    """
+    return [min(size, count - row // size * size) for row in range(count)]
+
+
+def _predictor(original: Path) -> es.TensorflowPredictEffnetDiscogs:
+    """Make Essentia's predictor for the original model, set to give the embeddings.
+
+    Nothing is set but the file of the model and the output to give.
+    """
+    return es.TensorflowPredictEffnetDiscogs(
+        graphFilename=str(original), output=_ORIGINAL_EMBEDDINGS
+    )
+
+
+def _load_reference(
+    audio: Sequence[Path],
+    quality: int | None,
+    predictor: es.TensorflowPredictEffnetDiscogs,
+    method: DiscogsEffnet,
+) -> _Loaded:
+    """Load every audio file with Essentia in one way, and make of its samples what is compared.
+
+    A file is loaded once. The predictor gives the embeddings of the reference, and the
+    port is given the very same samples, to make its vector of them.
+    """
+    embeddings: dict[int, np.ndarray] = {}
+    same_samples: dict[int, mx.array] = {}
+    for place, path in enumerate(audio):
+        samples = _loader(path, quality)()
+        embeddings[place] = _reference_embeddings(predictor, samples)
+        try:
+            patches = method.prepare(mx.array(samples))
+        except AnalysisError:
+            continue
+        vector = method.combine(_embed(method, patches))
+        mx.eval(vector)
+        same_samples[place] = vector
+    return _Loaded(embeddings=embeddings, same_samples=same_samples)
+
+
+def _reference_embeddings(
+    predictor: es.TensorflowPredictEffnetDiscogs, samples: np.ndarray
+) -> np.ndarray:
+    """Give what Essentia's predictor makes of some samples, as an array with a row for each patch.
+
+    For samples too few to fill one patch the predictor gives an empty list, and for no
+    samples at all it raises. Either way the result here is an array with no rows.
+    """
+    if not len(samples):
+        return np.zeros((0, 0), dtype=np.float32)
+    return np.asarray(predictor(samples), dtype=np.float32)
+
+
+def _compare_vectors(
+    names: Sequence[str], port: _Port, loaded: _Loaded
+) -> dict[int, VectorComparison]:
+    """Compare the port's vector of each file with the reference's, for one way of loading.
+
+    The result has the files that both versions made a vector of, by their places and in
+    the order of the places. The nearest other recording of a file is looked for among
+    those files.
+    """
+    reference = loaded.vectors(_REFERENCE_RULE)
+    places = sorted(port.vectors.keys() & reference.keys())
+    if not places:
+        return {}
+    ours = mx.stack([port.vectors[place] for place in places])
+    theirs = mx.stack([reference[place] for place in places])
+    distances = to_list(cosine_distances(ours, theirs), float)
+    between = _nested(pairwise_cosine_distances(theirs))
+    sources = [source_of(names[place]) for place in places]
+    compared = {}
+    for row, place in enumerate(places):
+        others = [other for other, source in enumerate(sources) if source != sources[row]]
+        nearest = nearest_first(between[row], others)[:1]
+        same_samples = loaded.same_samples.get(place)
+        compared[place] = VectorComparison(
+            name=names[place],
+            reference_patches=loaded.embeddings[place].shape[0],
+            port_patches=port.patches[place].shape[0],
+            distance=distances[row],
+            same_samples_distance=None
+            if same_samples is None
+            else _distance(same_samples, reference[place]),
+            error=relative_error(port.vectors[place], reference[place]),
+            nearest=names[places[nearest[0]]] if nearest else None,
+            nearest_distance=between[row][nearest[0]] if nearest else None,
+        )
+    return compared
+
+
+def _check_ratios(
+    names: Sequence[str],
+    port: _Port,
+    loaded: Mapping[str, _Loaded],
+    compared: Mapping[str, Mapping[int, VectorComparison]],
+    predictor: es.TensorflowPredictEffnetDiscogs,
+    method: DiscogsEffnet,
+) -> Check:
+    """Set the distance of each port's vector from the reference's against that between recordings.
+
+    The key number is the largest ratio of a file against the reference, which is the
+    first of the ways of loading. It is undefined when no file has a ratio, as when all the
+    files are forms of one recording.
+    """
+    reference = next(iter(loaded.values()))
+    lines = [
+        _VECTORS,
+        "\n",
+        f"The run of the port has {_WORKERS} threads that decode and batches of "
+        f"{method.batch_size} patches, and MLX runs it on {mx.default_device()}.\n",
+        _listing(
+            "the predictor of the reference, with the parameters it gives",
+            [_parameters(predictor, without={"graphFilename"})],
+        ),
+        _listing(
+            "what the predictor gave for each file from the loader of the reference, as the "
+            "element type and the shape of an array",
+            [
+                f"{names[place]}: {made.dtype} {made.shape}"
+                for place, made in reference.embeddings.items()
+            ],
+        ),
+        _listing("files the port made no vector of, which are not compared", port.turned_away),
+    ]
+    for way, files in compared.items():
+        without = [names[place] for place, made in loaded[way].embeddings.items() if not len(made)]
+        same_count = sum(file.port_patches == file.reference_patches for file in files.values())
+        lines += [
+            "\n",
+            f"Against {way}:\n",
+            "\n",
+            format_vectors(list(files.values())),
+            "\n",
+            f"files compared: {len(files)} of {len(names)}\n",
+            f"files with as many patches in both versions: {same_count} of {len(files)}\n",
+            _listing("files the reference made no patch of, which are not compared", without),
+            f"largest ratio: {_largest(_ratios(files))}\n",
+        ]
+    ratios = _ratios(next(iter(compared.values())))
+    known = {name: ratio for name, ratio in ratios.items() if ratio is not None}
+    if known:
+        worst = max(known, key=known.__getitem__)
+        number: float | None = known[worst]
+        quantity = f"{_VECTORS_QUANTITY} ({worst})"
+    else:
+        number = None
+        quantity = f"{_VECTORS_QUANTITY} (no file has one)"
+    return Check(name=_VECTORS_CHECK, quantity=quantity, number=number, detail="".join(lines))
+
+
+def _check_distances(
+    inputs: Sequence[InputFile],
+    port: _Port,
+    loaded: Mapping[str, _Loaded],
+    compared: Mapping[str, Mapping[int, VectorComparison]],
+) -> Check:
+    """Sum up the distance of the port's vectors from the reference's, and what it is made of.
+
+    The distances are set beside those from the same samples, beside the distance between
+    the two ways of loading, beside the distances between the reference's own vectors of
+    the forms of one recording, and they are taken under each of the three rules. The key
+    number is the largest end-to-end distance of a file against the reference, which is
+    undefined when no file was compared.
+    """
+    names = [file.name for file in inputs]
+    (reference_way, reference), *others = loaded.items()
+    lines = [_DISTANCE, "\n", _ORIGIN]
+    for way, files in compared.items():
+        end_to_end = {file.name: file.distance for file in files.values()}
+        same_samples = {file.name: file.same_samples_distance for file in files.values()}
+        lines.append(
+            _listing(
+                f"against {way}",
+                [
+                    _summed_up(group_errors("end to end", end_to_end)),
+                    _summed_up(group_errors("same samples", same_samples)),
+                ],
+            )
+        )
+    theirs = reference.vectors(_REFERENCE_RULE)
+    for way, other in others:
+        apart = {
+            names[place]: _distance(vector, theirs[place])
+            for place, vector in other.vectors(_REFERENCE_RULE).items()
+            if place in theirs
+        }
+        lines += [
+            "\n",
+            "The two ways of loading. The distance between the reference's own two vectors of a\n"
+            "file, one from each way of loading it:\n",
+            f"  {_summed_up(group_errors(f'{way}, against {reference_way}', apart))}\n",
+        ]
+
+    files = compared[reference_way]
+    forms = _compare_forms(inputs, files, theirs)
+    lines += ["\n", _FORMS, "\n"]
+    if forms:
+        kinds = dict.fromkeys(pair.differ_in for pair in forms)
+        lines += [
+            format_forms(forms),
+            "\n",
+            _listing(
+                "the distance between the reference's two vectors, over the pairs that differ "
+                "in the same things",
+                [
+                    _summed_up(
+                        group_errors(
+                            kind,
+                            {
+                                f"{pair.first} and {pair.second}": pair.reference_distance
+                                for pair in forms
+                                if pair.differ_in == kind
+                            },
+                        ),
+                        of="pairs",
+                    )
+                    for kind in kinds
+                ],
+            ),
+            _listing(
+                "the distance of the port from the reference, over the files of those pairs",
+                [
+                    _summed_up(
+                        group_errors(
+                            "end to end",
+                            {
+                                file.name: file.distance
+                                for file in files.values()
+                                if any(file.name in (pair.first, pair.second) for pair in forms)
+                            },
+                        )
+                    )
+                ],
+            ),
+        ]
+    else:
+        lines.append("No two of the files compared are forms of one recording.\n")
+
+    lines += ["\n", _RULES, "\n", *_rule_lines(names, port, reference)]
+
+    distances = {file.name: file.distance for file in files.values()}
+    if distances:
+        worst = max(distances, key=distances.__getitem__)
+        number: float | None = distances[worst]
+        quantity = f"{_DISTANCE_QUANTITY} ({worst})"
+    else:
+        number = None
+        quantity = f"{_DISTANCE_QUANTITY} (no file was compared)"
+    return Check(name=_DISTANCE_CHECK, quantity=quantity, number=number, detail="".join(lines))
+
+
+def _compare_forms(
+    inputs: Sequence[InputFile],
+    compared: Mapping[int, VectorComparison],
+    reference: Mapping[int, mx.array],
+) -> list[FormComparison]:
+    """Pair the files compared that are forms of one recording, in the order of the files."""
+    return [
+        FormComparison(
+            first=inputs[first].name,
+            second=inputs[second].name,
+            differ_in=", ".join(
+                kind for kind, of in _FORM_KINDS.items() if of(inputs[first]) != of(inputs[second])
+            )
+            or "nothing the table of the inputs shows",
+            reference_distance=_distance(reference[first], reference[second]),
+            first_distance=compared[first].distance,
+            second_distance=compared[second].distance,
+        )
+        for first, second in combinations(compared, 2)
+        if source_of(inputs[first].name) == source_of(inputs[second].name)
+    ]
+
+
+def _rule_lines(names: Sequence[str], port: _Port, reference: _Loaded) -> list[str]:
+    """Try each rule of the method against NumPy's, alone and end to end, and say what came of it.
+
+    The result is the lines of that part of the section: for each rule, the error of the
+    rule of the port against NumPy's on the port's own embeddings, and the distance between
+    the port's vector and the reference's under the rule, each summed up over the files.
+    """
+    alone = []
+    end_to_end = []
+    for rule, numpy_rule in _NUMPY_RULES.items():
+        ruled = DiscogsEffnet(pooling=rule)
+        theirs = reference.vectors(rule)
+        errors: dict[str, float | None] = {}
+        distances: dict[str, float | None] = {}
+        for place, embeddings in port.embeddings.items():
+            ours = ruled.combine(embeddings)
+            by_numpy = mx.array(numpy_rule(np.array(embeddings), axis=0))
+            errors[names[place]] = relative_error(ours, by_numpy).euclidean
+            if place in theirs:
+                distances[names[place]] = _distance(ours, theirs[place])
+        alone.append(_summed_up(group_errors(rule, errors)))
+        end_to_end.append(_summed_up(group_errors(rule, distances)))
+    return [
+        _listing(
+            "the rule of the port against NumPy's, on the same embeddings (relative error, "
+            "Euclidean)",
+            alone,
+        ),
+        _listing(
+            "the port's vector against the reference's under each rule, end to end (1 - cosine)",
+            end_to_end,
+        ),
+    ]
+
+
+def _check_ranking(names: Sequence[str], port: _Port, reference: Mapping[int, mx.array]) -> Check:
+    """Compare the order of the other files about each file under the port and the reference.
+
+    The files are those both versions made a vector of. The key number is how many of them
+    have another file nearest under the port than under the reference, which is undefined
+    when no file was compared.
+    """
+    places = sorted(port.vectors.keys() & reference.keys())
+    if not places:
+        return Check(
+            name=_RANKING_CHECK,
+            quantity=_RANKING_QUANTITY,
+            number=None,
+            detail=_RANKING + "\nNo file has a vector in both versions, so nothing is ranked.\n",
+        )
+    ours = _nested(pairwise_cosine_distances(mx.stack([port.vectors[place] for place in places])))
+    theirs = _nested(pairwise_cosine_distances(mx.stack([reference[place] for place in places])))
+    files = [names[place] for place in places]
+    rankings = [compare_rankings(ours[row], theirs[row], place=row) for row in range(len(files))]
+
+    def order(distances: Sequence[Sequence[float]], row: int) -> list[int]:
+        """Put the other files in order about one file, from the nearest."""
+        return nearest_first(distances[row], [other for other in range(len(files)) if other != row])
+
+    def first_three(distances: Sequence[Sequence[float]], row: int) -> str:
+        """Name the first three of the other files about one file."""
+        return ", ".join(files[other] for other in order(distances, row)[:3])
+
+    other_nearest = []
+    for row, file in enumerate(files):
+        if rankings[row].same_nearest:
+            continue
+        of_reference, of_port = order(theirs, row)[0], order(ours, row)[0]
+        other_nearest.append(
+            f"{file}: the reference has {files[of_reference]} nearest, at "
+            f"{format_number(theirs[row][of_reference])}, and the port {files[of_port]}, "
+            f"which the reference has at {format_number(theirs[row][of_port])}"
+        )
+    correlations = {
+        file: ranking.correlation
+        for file, ranking in zip(files, rankings, strict=True)
+        if ranking.correlation is not None
+    }
+    lines = [
+        _RANKING,
+        "\n",
+        f"files ranked about, each among the {len(files) - 1} others: {len(files)}\n",
+        f"files with the same nearest file in both versions: "
+        f"{sum(ranking.same_nearest for ranking in rankings)} of {len(files)}\n",
+        _listing("files with another nearest file", other_nearest),
+        f"files with the same first three in the same order in both versions: "
+        f"{sum(ranking.same_first_three for ranking in rankings)} of {len(files)}\n",
+        _listing(
+            "files with other first three",
+            [
+                f"{file}: the reference has {first_three(theirs, row)}, and the port "
+                f"{first_three(ours, row)}"
+                for row, file in enumerate(files)
+                if not rankings[row].same_first_three
+            ],
+        ),
+        f"files whose whole order is the same in both versions, which is a rank correlation "
+        f"of 1: {sum(value == 1 for value in correlations.values())} of {len(files)}\n",
+    ]
+    if correlations:
+        lowest = min(correlations, key=correlations.__getitem__)
+        typical = group_errors("rank correlation", correlations).typical
+        lines += [
+            f"lowest rank correlation: {correlations[lowest]:.6f} ({lowest})\n",
+            f"typical rank correlation, the median over the files: {typical:.6f}\n",
+        ]
+    return Check(
+        name=_RANKING_CHECK,
+        quantity=f"{_RANKING_QUANTITY}, of {len(files)}",
+        number=sum(not ranking.same_nearest for ranking in rankings),
+        detail="".join(lines),
+    )
+
+
+def _check_batches(
+    names: Sequence[str],
+    port: _Port,
+    among_others: _AmongOthers,
+    method: DiscogsEffnet,
+) -> Check:
+    """Compare the embeddings of each file's patches among those of other files with the same alone.
+
+    The key number is the largest Euclidean error of a file. It is undefined when no file
+    has patches, and when the error of some file is undefined.
+    """
+    errors = {
+        place: relative_error(among_others.embeddings[place], alone)
+        for place, alone in port.embeddings.items()
+    }
+    # For every patch of every file: whether its two batches held as many patches, and
+    # whether its two embeddings have the same bits.
+    patches = [
+        (alone_size == among_size, same)
+        for place, alone in port.embeddings.items()
+        for alone_size, among_size, same in zip(
+            _batch_sizes(alone.shape[0], method.batch_size),
+            among_others.batch_sizes[place],
+            _same_rows(among_others.embeddings[place], alone),
+            strict=True,
+        )
+    ]
+    same_files = sum(
+        _same_bits(among_others.embeddings[place], alone)
+        for place, alone in port.embeddings.items()
+    )
+    lines = [
+        _BATCHES,
+        "\n",
+        f"files: {len(errors)}, with {len(patches)} patches between them, in batches of "
+        f"{method.batch_size}\n",
+        f"files whose embeddings are the same bit for bit both ways: {same_files} of "
+        f"{len(errors)}\n",
+        f"patches whose two batches held as many patches: "
+        f"{sum(same_size for same_size, _same in patches)}, of which the same bit for bit both "
+        f"ways: {sum(same for same_size, same in patches if same_size)}\n",
+        f"patches whose two batches held different numbers of patches: "
+        f"{sum(not same_size for same_size, _same in patches)}, of which the same bit for bit "
+        f"both ways: {sum(same for same_size, same in patches if not same_size)}\n",
+        _listing(
+            "the error of the embeddings of a file among others",
+            [
+                _summed_up(
+                    group_errors(norm, {names[place]: of(error) for place, error in errors.items()})
+                )
+                for norm, of in (
+                    ("Euclidean", lambda error: error.euclidean),
+                    ("maximum", lambda error: error.maximum),
+                )
+            ],
+        ),
+    ]
+    known = {
+        place: error.euclidean for place, error in errors.items() if error.euclidean is not None
+    }
+    if known and len(known) == len(errors):
+        worst = max(known, key=known.__getitem__)
+        lines.append(
+            f"furthest apart in {names[worst]}: "
+            f"{_furthest_embedding(among_others.embeddings[worst], port.embeddings[worst])}\n"
+        )
+        number: float | None = known[worst]
+        quantity = f"{_BATCHES_QUANTITY} ({names[worst]})"
+    else:
+        number = None
+        quantity = f"{_BATCHES_QUANTITY} (not every file has one)"
+
+    lines += ["\n", *_pipeline_lines(names, port, among_others.embeddings, method)]
+    return Check(name=_BATCHES_CHECK, quantity=quantity, number=number, detail="".join(lines))
+
+
+def _pipeline_lines(
+    names: Sequence[str],
+    port: _Port,
+    among_others: Mapping[int, mx.array],
+    method: DiscogsEffnet,
+) -> list[str]:
+    """Set the vectors the pipeline made beside the rule applied to the embeddings of this check.
+
+    The pipeline fills its batches from the files as its threads finish them, which is a
+    third way of putting patches side by side. The result is the lines that say how its
+    vectors compare with those made of the embeddings of each of the two ways here.
+    """
+    lines = [
+        "The vectors of the pipeline, which are the port's in the checks before this, come\n"
+        "from batches filled in a third way: with the patches of the files one file after\n"
+        "another, in the order its threads finished them. Each is set here beside the rule of\n"
+        "the method applied to the embeddings of the file from each of the two ways above.\n"
+    ]
+    for way, embeddings in (("alone", port.embeddings), ("among others", among_others)):
+        made = {place: method.combine(rows) for place, rows in embeddings.items()}
+        same = sum(_same_bits(port.vectors[place], vector) for place, vector in made.items())
+        errors = {
+            names[place]: relative_error(port.vectors[place], vector).euclidean
+            for place, vector in made.items()
+        }
+        lines.append(
+            _listing(
+                f"the vector of the pipeline against that of the embeddings {way}",
+                [
+                    f"the same bit for bit: {same} of {len(made)} files",
+                    _summed_up(group_errors("relative error, Euclidean", errors)),
+                ],
+            )
+        )
+    return lines
+
+
+def _check_determinism(names: Sequence[str], port: _Port) -> Check:
+    """Compare the vectors of two runs of the pipeline over the same files, bit for bit.
+
+    The key number is how many files have not the same vector from both runs. A file that
+    only one of the runs made a vector of is among them.
+    """
+    both = sorted(port.vectors.keys() & port.again.keys())
+    one_only = sorted(port.vectors.keys() ^ port.again.keys())
+    differing = [place for place in both if not _same_bits(port.vectors[place], port.again[place])]
+    lines = [
+        _DETERMINISM,
+        "\n",
+        f"Each run has {_WORKERS} threads that decode.\n",
+        f"files with a vector from both runs: {len(both)}\n",
+        f"files whose two vectors are the same bit for bit: {len(both) - len(differing)} of "
+        f"{len(both)}\n",
+        _listing(
+            "files whose two vectors differ, with the relative error of the second against "
+            "the first, Euclidean, and 1 less the cosine between the two",
+            [
+                f"{names[place]}: "
+                f"{format_number(relative_error(port.again[place], port.vectors[place]).euclidean)}"
+                f", 1 - {format_number(_distance(port.again[place], port.vectors[place]))}"
+                for place in differing
+            ],
+        ),
+        _listing(
+            "files with a vector from one of the runs only",
+            [names[place] for place in one_only],
+        ),
+    ]
+    return Check(
+        name=_DETERMINISM_CHECK,
+        quantity=f"{_DETERMINISM_QUANTITY}, of {len(both) + len(one_only)}",
+        number=len(differing) + len(one_only),
+        detail="".join(lines),
+    )
+
+
+def _ratios(files: Mapping[int, VectorComparison]) -> dict[str, float | None]:
+    """Give the ratio of each file compared, by the name of the file."""
+    return {file.name: file.ratio for file in files.values()}
+
+
+def _largest(numbers: Mapping[str, float | None]) -> str:
+    """Say which of the numbers that are known is the largest, and what it belongs to."""
+    known = {name: number for name, number in numbers.items() if number is not None}
+    if not known:
+        return format_number(None)
+    name = max(known, key=known.__getitem__)
+    return f"{format_number(known[name])} ({name})"
+
+
+def _summed_up(group: ErrorGroup, of: str = "files") -> str:
+    """Give the typical and the worst of some numbers as one line, under the name of the group."""
+    if group.worst is None:
+        return f"{group.name}: no number over {group.files} {of}"
+    return (
+        f"{group.name}: typical {format_number(group.typical)}, worst "
+        f"{format_number(group.worst)} ({group.worst_file}), over {group.files} {of}"
+    )
+
+
+def _distance(values: mx.array, reference: mx.array) -> float:
+    """Give 1 less the cosine of the angle between two vectors."""
+    rows = cosine_distances(mx.expand_dims(values, 0), mx.expand_dims(reference, 0))
+    return to_float(rows[0])
+
+
+def _nested(table: mx.array) -> list[list[float]]:
+    """Give a two-dimensional array as a list of its rows, each a list of numbers."""
+    return [to_list(row, float) for row in table]
+
+
+def _same_bits(first: mx.array, second: mx.array) -> bool:
+    """Say whether two arrays have the same shape and the same bits in every value."""
+    return first.shape == second.shape and bytes(memoryview(first)) == bytes(memoryview(second))
+
+
+def _same_rows(first: mx.array, second: mx.array) -> list[bool]:
+    """Say of each row of two arrays of one shape whether it has the same bits in both."""
+    ours, theirs = bytes(memoryview(first)), bytes(memoryview(second))
+    width = len(ours) // first.shape[0]
+    return [
+        ours[start : start + width] == theirs[start : start + width]
+        for start in range(0, len(ours), width)
+    ]
+
+
+def _furthest_embedding(values: mx.array, reference: mx.array) -> str:
+    """Say where the embeddings of a file differ most between two ways of making them."""
+    patch, value = worst_place(values, reference)
+    ours, theirs = to_float(values[patch, value]), to_float(reference[patch, value])
+    return (
+        f"patch {patch}, value {value}: among others it is {ours:.9g} and alone {theirs:.9g}, "
+        f"which are {format_number(abs(ours - theirs))} apart"
+    )
+
+
 def _parameters(
-    algorithm: es.FrameCutter | es.TensorflowInputMusiCNN | es.MonoLoader,
+    algorithm: es.FrameCutter
+    | es.TensorflowInputMusiCNN
+    | es.MonoLoader
+    | es.TensorflowPredictEffnetDiscogs,
     without: Collection[str] = (),
 ) -> str:
     """Name an Essentia algorithm and give each of its parameters as it reports them itself.
 
-    The parameters named in `without` are left out.
+    The parameters named in `without` are left out. A parameter that is a string with
+    nothing in it is shown as two quotation marks.
     """
     names = [name for name in algorithm.parameterNames() if name not in without]
     if not names:
         return f"{algorithm.name()}: it has no parameters"
+    values = {name: algorithm.paramValue(name) for name in names}
     return f"{algorithm.name()}: " + ", ".join(
-        f"{name} {algorithm.paramValue(name)}" for name in names
+        f"{name} {_EMPTY_STRING if value == '' else value}" for name, value in values.items()
     )
 
 

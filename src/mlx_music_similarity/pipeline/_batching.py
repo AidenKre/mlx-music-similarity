@@ -3,6 +3,7 @@
 from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from typing import NamedTuple
 
 import mlx.core as mx
@@ -80,7 +81,7 @@ class Batcher[T]:
     takes gives the last batch, which is as large as what is left.
     """
 
-    def __init__(self, method: Method, batch_size: int) -> None:
+    def __init__(self, method: Method, batch_size: int, files: Path | None = None) -> None:
         """Make a batcher with no tracks.
 
         Args:
@@ -88,9 +89,13 @@ class Batcher[T]:
                 step makes every vector.
             batch_size: How many items a full batch holds, which has to be at least 1. The
                 size the method declares is not looked at.
+            files: The folder that holds the files of the method, which the compute step is
+                given with every batch. Left out, the compute step is given None and finds
+                the folder itself.
         """
         self._method = method
         self._batch_size = batch_size
+        self._files = files
         # The tracks that still have items to compute, in the order they were added. Only the
         # first of them can have had some of its items computed already.
         self._tracks: deque[_Unfinished[T]] = deque()
@@ -149,7 +154,7 @@ class Batcher[T]:
                 for unfinished, count in shares
             ]
         )
-        results = self._method.compute(batch)
+        results = self._method.compute(batch, self._files)
         self._waiting -= size
 
         completed: list[tuple[T, mx.array]] = []

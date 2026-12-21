@@ -16,24 +16,30 @@ import mlx.core as mx
 import pytest
 
 from tools.discogs_effnet._report import (
+    BandComparison,
     Check,
     Header,
     InputFile,
     ModelFile,
     PartComparison,
     RelativeError,
+    SpectrogramComparison,
     Statistics,
     Tie,
     closest_array,
+    compare_bands,
     cosine_distances,
+    format_bands,
     format_header,
     format_inputs,
     format_number,
     format_parts,
     format_report,
+    format_spectrograms,
     format_summary,
     match_arrays,
     relative_error,
+    shared_frames,
     statistics,
     worst_place,
 )
@@ -105,6 +111,45 @@ PARTS = [
         cumulative=RelativeError(euclidean=7e-07, maximum=8e-07),
         reference=Statistics(mean=0.125, spread=3.5),
         port=Statistics(mean=0.375, spread=4.5),
+    ),
+]
+
+# Two frames of two bands. In the first band the reference has size 5 and a largest value
+# of 4, and in the second a size of the square root of 5 and a largest value of 2.
+SPECTROGRAM_REFERENCE = [[3.0, 1.0], [-4.0, 2.0]]
+# It differs from the reference by 3 in one frame of the first band and by 2 in one frame
+# of the second.
+SPECTROGRAM = [[6.0, 1.0], [-4.0, 0.0]]
+
+BANDS = [
+    BandComparison(
+        band=0,
+        error=RelativeError(euclidean=1e-07, maximum=2e-07),
+        reference_mean=0.5,
+        port_mean=0.25,
+    ),
+    BandComparison(
+        band=1,
+        error=RelativeError(euclidean=3e-07, maximum=4e-07),
+        reference_mean=1.5,
+        port_mean=2.5,
+    ),
+]
+
+SPECTROGRAMS = [
+    SpectrogramComparison(
+        name="first.flac",
+        reference_frames=189,
+        port_frames=188,
+        error=RelativeError(euclidean=1e-07, maximum=2e-07),
+        largest_difference=5e-06,
+    ),
+    SpectrogramComparison(
+        name="the second one.mp3",
+        reference_frames=11340,
+        port_frames=11342,
+        error=RelativeError(euclidean=3e-07, maximum=4e-07),
+        largest_difference=6e-06,
     ),
 ]
 
@@ -437,6 +482,101 @@ def test_values_that_are_all_the_same_have_no_spread() -> None:
     assert statistics(mx.full((2, 3), 7.0)).spread == pytest.approx(0.0, abs=TOLERANCE)
 
 
+# The frames two spectrograms both have.
+
+
+def test_frames_the_port_has_beyond_those_of_the_reference_are_left_out() -> None:
+    values = mx.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
+    reference = mx.array([[7.0, 8.0], [9.0, 10.0]])
+
+    kept, kept_reference = shared_frames(values, reference)
+
+    assert kept.tolist() == [[1.0, 2.0], [3.0, 4.0]]
+    assert kept_reference.tolist() == [[7.0, 8.0], [9.0, 10.0]]
+
+
+def test_frames_the_reference_has_beyond_those_of_the_port_are_left_out() -> None:
+    values = mx.array([[1.0, 2.0]])
+    reference = mx.array([[7.0, 8.0], [9.0, 10.0], [11.0, 12.0]])
+
+    kept, kept_reference = shared_frames(values, reference)
+
+    assert kept.tolist() == [[1.0, 2.0]]
+    assert kept_reference.tolist() == [[7.0, 8.0]]
+
+
+def test_spectrograms_of_as_many_frames_are_kept_whole() -> None:
+    kept, kept_reference = shared_frames(mx.array(SPECTROGRAM), mx.array(SPECTROGRAM_REFERENCE))
+
+    assert kept.tolist() == SPECTROGRAM
+    assert kept_reference.tolist() == SPECTROGRAM_REFERENCE
+
+
+def test_spectrogram_without_a_frame_leaves_none_to_share() -> None:
+    kept, kept_reference = shared_frames(mx.zeros((0, 2)), mx.array(SPECTROGRAM_REFERENCE))
+
+    assert kept.shape == (0, 2)
+    assert kept_reference.shape == (0, 2)
+
+
+def test_spectrograms_of_different_numbers_of_bands_are_refused() -> None:
+    with pytest.raises(ValueError, match=r"\(4, 3\).*\(4, 2\)"):
+        shared_frames(mx.zeros((4, 3)), mx.zeros((4, 2)))
+
+
+def test_arrays_that_are_not_frames_of_bands_are_refused() -> None:
+    with pytest.raises(ValueError, match=r"\(6,\).*\(6,\)"):
+        shared_frames(mx.zeros((6,)), mx.zeros((6,)))
+
+
+# The bands of a spectrogram, one at a time.
+
+
+def test_band_has_the_error_of_its_own_values_over_every_frame() -> None:
+    first, second = compare_bands(mx.array(SPECTROGRAM), mx.array(SPECTROGRAM_REFERENCE))
+
+    assert first.error.euclidean == pytest.approx(3 / 5, abs=TOLERANCE)
+    assert first.error.maximum == pytest.approx(3 / 4, abs=TOLERANCE)
+    assert second.error.euclidean == pytest.approx(2 / math.sqrt(5), abs=TOLERANCE)
+    assert second.error.maximum == pytest.approx(2 / 2, abs=TOLERANCE)
+
+
+def test_band_comes_with_the_mean_of_the_reference_in_it() -> None:
+    first, second = compare_bands(mx.array(SPECTROGRAM), mx.array(SPECTROGRAM_REFERENCE))
+
+    assert first.reference_mean == pytest.approx(-0.5, abs=TOLERANCE)
+    assert second.reference_mean == pytest.approx(1.5, abs=TOLERANCE)
+
+
+def test_band_comes_with_the_mean_of_the_port_in_it() -> None:
+    first, second = compare_bands(mx.array(SPECTROGRAM), mx.array(SPECTROGRAM_REFERENCE))
+
+    assert first.port_mean == pytest.approx(1.0, abs=TOLERANCE)
+    assert second.port_mean == pytest.approx(0.5, abs=TOLERANCE)
+
+
+def test_bands_are_numbered_from_zero_in_their_order() -> None:
+    bands = compare_bands(mx.zeros((2, 3)), mx.zeros((2, 3)))
+
+    assert [band.band for band in bands] == [0, 1, 2]
+
+
+def test_band_the_reference_has_only_zeros_in_has_an_undefined_error_by_itself() -> None:
+    # Taken over the whole spectrogram, the error would be defined.
+    values = mx.array([[1.0, 5.0], [2.0, 5.0]])
+    reference = mx.array([[0.0, 5.0], [0.0, 5.0]])
+
+    silent, sounding = compare_bands(values, reference)
+
+    assert silent.error == RelativeError(euclidean=None, maximum=None)
+    assert sounding.error == RelativeError(euclidean=0.0, maximum=0.0)
+
+
+def test_bands_of_spectrograms_of_different_shapes_are_refused() -> None:
+    with pytest.raises(ValueError, match=r"\(3, 2\).*\(2, 2\)"):
+        compare_bands(mx.zeros((3, 2)), mx.zeros((2, 2)))
+
+
 # How far apart the directions of two rows are.
 
 
@@ -629,6 +769,74 @@ def test_parts_table_prints_an_error_that_is_undefined_as_the_word() -> None:
         "1.000e-07",
         "2.000e-07",
     ]
+
+
+# The table of the spectrograms of the files.
+
+
+def test_spectrograms_table_has_a_row_for_each_file_under_two_rows_of_headings() -> None:
+    assert cells(format_spectrograms(SPECTROGRAMS)) == [
+        ["file", "frames", "relative error", "largest"],
+        ["", "reference", "port", "compared", "Euclidean", "maximum", "difference"],
+        ["first.flac", "189", "188", "188", "1.000e-07", "2.000e-07", "5.000e-06"],
+        ["the second one.mp3", "11340", "11342", "11340", "3.000e-07", "4.000e-07", "6.000e-06"],
+    ]
+
+
+def test_spectrograms_table_starts_each_column_at_the_same_place_in_every_row() -> None:
+    over, under, first, second = format_spectrograms(SPECTROGRAMS).splitlines()
+
+    assert over.index("frames") == under.index("reference") == second.index("11340")
+    assert over.index("relative error") == under.index("Euclidean") == first.index("1.000e-07")
+    assert over.index("largest") == under.index("difference") == second.index("6.000e-06")
+
+
+def test_spectrograms_table_says_so_when_a_file_has_no_frame_to_compare() -> None:
+    file = SpectrogramComparison(
+        name="empty.flac",
+        reference_frames=1,
+        port_frames=0,
+        error=None,
+        largest_difference=None,
+    )
+
+    assert cells(format_spectrograms([file]))[2] == [
+        "empty.flac",
+        "1",
+        "0",
+        "0",
+        *["not compared"] * 3,
+    ]
+
+
+# The table of the bands.
+
+
+def test_bands_table_has_a_row_for_each_band_under_two_rows_of_headings() -> None:
+    assert cells(format_bands(BANDS)) == [
+        ["band", "relative error", "mean"],
+        ["", "Euclidean", "maximum", "reference", "port"],
+        ["0", "1.000e-07", "2.000e-07", "5.000e-01", "2.500e-01"],
+        ["1", "3.000e-07", "4.000e-07", "1.500e+00", "2.500e+00"],
+    ]
+
+
+def test_bands_table_starts_each_column_at_the_same_place_in_every_row() -> None:
+    over, under, first, second = format_bands(BANDS).splitlines()
+
+    assert over.index("relative error") == under.index("Euclidean") == first.index("1.000e-07")
+    assert over.index("mean") == under.index("reference") == second.index("1.500e+00")
+
+
+def test_bands_table_prints_an_error_that_is_undefined_as_the_word() -> None:
+    band = BandComparison(
+        band=7,
+        error=RelativeError(euclidean=None, maximum=None),
+        reference_mean=0.0,
+        port_mean=0.25,
+    )
+
+    assert cells(format_bands([band]))[2][:3] == ["7", "undefined", "undefined"]
 
 
 # The summary.

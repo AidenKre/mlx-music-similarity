@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any, NamedTuple, cast
 
 import mlx.core as mx
+import mlx.nn as nn
+from mlx.utils import tree_flatten
 
 
 def float32_from_bytes(data: Buffer) -> mx.array:
@@ -78,6 +80,19 @@ def load_safetensors(path: Path) -> SafetensorsFile:
             mx.load(path, format="safetensors", return_metadata=True),
         )
     )
+
+
+def flattened_parameters(module: nn.Module) -> list[tuple[str, mx.array]]:
+    """Return every parameter of a module as a pair of its full name and its array.
+
+    A full name is the way from the module to the array, with a dot between the steps: the
+    name of an attribute, or the place in a list, counted from 0. A file of weights names
+    its arrays in the same way. The pairs are in the order in which the module was given its
+    parameters, and the arrays are the ones it holds, not copies. Nothing is evaluated.
+    """
+    # MLX declares both shapes its flattening can return; without a destination to fill, it
+    # returns this one, and every leaf of the parameters of a module is an array.
+    return cast(list[tuple[str, mx.array]], tree_flatten(module.parameters()))
 
 
 def _from_buffer(data: Buffer) -> mx.array:

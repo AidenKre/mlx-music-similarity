@@ -214,7 +214,7 @@ def analyze(start_call: StartCall) -> Analyze:
     """Give a function that makes the call under test on a thread of its own.
 
     It takes the tracks, the method and the number of workers, and by name `decode`,
-    `queue_bound`, `timings`, `on_vector` and `at_the_end`. `on_vector` is called for each
+    `queue_bound`, `timings`, `files`, `on_vector` and `at_the_end`. `on_vector` is called for each
     track handed back, after the track has been noted, on the thread it was handed back on.
     `at_the_end` is called on the thread that made the call, the moment the call ends,
     however it ends.
@@ -233,6 +233,7 @@ def analyze(start_call: StartCall) -> Analyze:
         decode: Decoder | None = None,
         queue_bound: int | None = None,
         timings: RunTimings | None = None,
+        files: Path | None = None,
         on_vector: Callable[[object, mx.array], object] = lambda track, vector: None,
         at_the_end: Callable[[], object] = lambda: None,
     ) -> Analysis:
@@ -258,6 +259,7 @@ def analyze(start_call: StartCall) -> Analyze:
                         decode=decode,
                         queue_bound=queue_bound,
                         timings=timings,
+                        files=files,
                     )
                 )
             except Exception:
@@ -726,6 +728,48 @@ def test_vectors_are_handed_back_on_the_calling_thread(
 
     assert analysis.failures() == []
     assert analysis.handed_on == [analysis.caller] * 7
+
+
+@pytest.fixture
+def folders_given(fake_method: FakeMethod, monkeypatch: pytest.MonkeyPatch) -> list[Path | None]:
+    """Give the list that the folder of files is added to each time the compute step is called.
+
+    Each call adds what it was given for `files`, and then computes as before.
+    """
+    given: list[Path | None] = []
+    stand_in = type(fake_method())
+    compute = stand_in.compute
+
+    def watched(self: Method, items: mx.array, files: Path | None = None) -> mx.array:
+        given.append(files)
+        return compute(self, items, files)
+
+    monkeypatch.setattr(stand_in, "compute", watched)
+    return given
+
+
+def test_compute_step_is_given_the_folder_of_the_files_with_every_batch(
+    analyze: Analyze, fake_method: FakeMethod, folders_given: list[Path | None]
+) -> None:
+    decoder = StandInDecoder(mixed())
+    folder = Path("/cache/fake/1")
+
+    analysis = analyze(decoder.tracks, fake_method(batch_size=4), 2, decode=decoder, files=folder)
+
+    assert analysis.failures() == []
+    # 23 items make five batches of 4 and one of 3.
+    assert folders_given == [folder] * 6
+
+
+def test_compute_step_is_given_no_folder_when_the_caller_gives_none(
+    analyze: Analyze, fake_method: FakeMethod, folders_given: list[Path | None]
+) -> None:
+    decoder = StandInDecoder(mixed())
+
+    analysis = analyze(decoder.tracks, fake_method(batch_size=4), 2, decode=decoder)
+
+    assert analysis.failures() == []
+    assert folders_given == [None] * 6
 
 
 def test_preparation_runs_on_the_decoding_threads_and_not_on_the_calling_thread(

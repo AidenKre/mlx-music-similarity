@@ -9,7 +9,8 @@ place of standard input.
 The method is the stand-in of the tests, registered under the name "fake", made with the
 file a test wants it to need. What fetches is a stand-in too, so nothing comes over the
 network, and the cache is a folder inside the temporary folder of the test, which every test
-is given. Every hash is worked out from bytes that this file states.
+is given. Every hash is worked out from bytes that this file states. One test is of the
+method the package itself registers, with a file of weights that a helper made for it.
 
 How a file is fetched, checked and put in its place has tests of its own, beside the code
 that does it. The tests here are about what the command adds: what it asks and when, what
@@ -28,7 +29,7 @@ import pytest
 
 from mlx_music_similarity.assets._download import Asset
 from mlx_music_similarity.cli._main import main
-from mlx_music_similarity.methods._base import Method
+from mlx_music_similarity.methods._base import Method, find_method
 
 # The types of the helpers that the conftest file hands out.
 type FakeMethod = Callable[..., Method]
@@ -426,6 +427,30 @@ def test_method_that_needs_no_files_ends_with_status_0_with_nothing_asked(
     assert not temporary_cache.exists()
 
 
+@pytest.mark.usefixtures("discogs_effnet_weights")
+def test_name_of_the_first_method_is_known_and_its_file_is_fetched_from_its_address(
+    fetch_as: FetchAs, temporary_cache: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # No test registers this name: the package does, when it is imported. The method needs
+    # one file. The helper wrote a file of weights into the cache and pinned the method to
+    # it. Here the file is taken out of the cache again and is what is found at the address
+    # the method gives for it, so the command has it to fetch.
+    [asset] = find_method("discogs-effnet").assets
+    file = temporary_cache / "discogs-effnet" / "1" / asset.name
+    content = file.read_bytes()
+    file.unlink()
+    fetched = fetch_as({asset.url: content})
+
+    status = run(["download", "discogs-effnet", "--yes"])
+
+    written = capsys.readouterr()
+    assert status == DONE
+    assert fetched == [asset.url]
+    assert file.read_bytes() == content
+    assert str(file.parent) in written.out
+    assert "CC BY-NC-SA 4.0" in written.err
+
+
 # A name that is not the name of a method.
 
 
@@ -449,15 +474,6 @@ def test_unknown_name_is_reported_on_standard_error_with_the_names_there_are(
     assert "'no-such-method'" in written.err
     assert "'fake'" in written.err
     assert written.out == ""
-
-
-def test_name_is_unknown_while_no_method_is_registered(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    status = run(["download", "discogs-effnet"])
-
-    assert status == FAILED
-    assert "'discogs-effnet'" in capsys.readouterr().err
 
 
 # A fetch that fails.

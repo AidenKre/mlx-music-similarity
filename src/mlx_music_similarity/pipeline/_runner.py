@@ -268,7 +268,8 @@ class _Decoders[T]:
         """Decode the file at `path` and return the items of the track, holding their values.
 
         Raises:
-            AnalysisError: If the track is too short to give a single item.
+            AnalysisError: If the prepare step of the method turns the track away, or if
+                the track is too short to give a single item.
         """
         with self._timings.timed(Stage.DECODING):
             samples = self._decode(path, self._method.audio)
@@ -280,8 +281,8 @@ class _Decoders[T]:
             items = self._method.prepare(samples)
             if items.shape[0] == 0:
                 raise AnalysisError(f"{path} is too short to analyse")
-            # This is the one evaluation of the track on this thread. It has to happen here:
-            # MLX cannot work out on one thread what was set up on another.
+            # The items must hold their values before they leave this thread: MLX cannot work
+            # out on one thread what was set up on another. If they do already, this is free.
             mx.eval(items)
         return items
 
@@ -295,6 +296,7 @@ def analyze_tracks[T](
     decode: Decoder | None = None,
     queue_bound: int | None = None,
     timings: RunTimings | None = None,
+    files: Path | None = None,
 ) -> list[tuple[T, Exception]]:
     """Work out the vector of each track, decoding on threads of its own and computing here.
 
@@ -330,6 +332,9 @@ def analyze_tracks[T](
         timings: What the time of each stage is recorded in, and what writes the summary of
             the run to the debug log. It serves this run and no other. Left out, the run
             makes its own, which reads the real clock.
+        files: The folder that holds the files of the method, as the caller checked it,
+            which the compute step of the method is given with every batch. Left out, the
+            compute step is given None and finds the folder itself.
 
     Returns:
         The tracks that failed for a reason of their own, in the order they were given in,
@@ -354,7 +359,7 @@ def analyze_tracks[T](
     decoders = _Decoders(
         tracks, method, _FfmpegDecoder() if decode is None else decode, queue, timings
     )
-    batcher = Batcher[_Placed[T]](method, method.batch_size)
+    batcher = Batcher[_Placed[T]](method, method.batch_size, files)
     timings.start(count)
     try:
         decoders.start(count)

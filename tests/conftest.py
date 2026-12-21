@@ -12,30 +12,37 @@ The helpers come in five groups, in this order:
   inside its temporary folder. So nothing a test does can reach the cache of the user. With
   it comes a way to put a file of a method into that folder by hand.
 - Stand-ins, which replace something the package relies on, so that no test depends on file
-  modes, on what is installed on the machine, or on the network. One of them every test is
-  given without naming anything: it fails a test that is about to use the network.
+  modes, on what is installed on the machine, on a program that decodes audio, or on the
+  network. One of them every test is given without naming anything: it fails a test that is
+  about to use the network.
 - Readers, which tell a test something about a value that the value does not show by itself.
 - Methods, which give an analysis method that needs no model, the means to register one, a
-  way to have something called at the start of one of its steps, and a record of which files
-  were looked at to see whether a method can be used.
+  way to have something called at the start of one of its steps, a record of which files
+  were looked at to see whether a method can be used, and weights for the method that does
+  need a model.
 - Threads, which let a test make a call on a thread of its own.
 """
 
+import hashlib
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import NoReturn
 
 import mlx.core as mx
 import pytest
 
+from mlx_music_similarity._mlx import flattened_parameters
 from mlx_music_similarity.assets._download import Asset, Fetcher, has_hash
 from mlx_music_similarity.audio._spec import AudioSpec
 from mlx_music_similarity.errors import AnalysisError
-from mlx_music_similarity.methods import _base
+from mlx_music_similarity.methods import DiscogsEffnet, _base
 from mlx_music_similarity.methods._base import Method
+from mlx_music_similarity.methods.discogs_effnet import _weights
+from mlx_music_similarity.nn._efficientnet import EfficientNetB0
+from mlx_music_similarity.pipeline._runner import Decoder
 
 # How long the wait for a thread to end may take once a test is over, in seconds. A thread
 # ends in a moment unless the test or the code it tests is broken, so this only decides how
@@ -115,6 +122,60 @@ def put_ffmpeg_at(monkeypatch: pytest.MonkeyPatch) -> Callable[[str | None], Non
         monkeypatch.setattr("mlx_music_similarity.audio._ffmpeg.which", which)
 
     return switch
+
+
+class StandInDecoder:
+    """A stand-in for decoding with ffmpeg, which gives each file what a test chose for it.
+
+    Attributes:
+        decoded: The path of each call, added as the call is made.
+    """
+
+    def __init__(self, outcomes: Mapping[str, list[float] | Exception]) -> None:
+        self._outcomes = dict(outcomes)
+        self.decoded: list[Path] = []
+
+    def __call__(self, path: Path, spec: AudioSpec) -> mx.array:
+        """Return the samples chosen for the file at `path`, or raise the error chosen for it."""
+        self.decoded.append(path)
+        outcome = self._outcomes[path.name]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return mx.array(outcome)
+
+    def stop(self) -> None:
+        """Do nothing. A call here is over in a moment, so there is none to end."""
+
+
+@pytest.fixture
+def decode_as(
+    monkeypatch: pytest.MonkeyPatch, put_ffmpeg_at: Callable[[str | None], None]
+) -> Callable[[Mapping[str, list[float] | Exception]], list[Path]]:
+    """Give a function that puts a stand-in where the library has its tracks decoded.
+
+    It takes what decoding gives for each file, under the name of the file without its
+    folder: the samples of the track, or the error to raise for it. From then on, until the
+    test ends, an analysis starts no program. Each track gets what was chosen for its file,
+    and a file that was not named ends the analysis with a `KeyError`. Calling the function
+    again puts a new stand-in in place of the last.
+
+    It returns a list that the path of a track is added to each time the stand-in is asked
+    to decode it, so that a test can see which tracks were decoded, and from where. With one
+    worker the paths are in the order the tracks were decoded in.
+
+    An analysis looks for ffmpeg before it decodes anything, so the function also makes
+    ffmpeg count as installed. A test that wants it missing says so with `put_ffmpeg_at`
+    after calling this.
+    """
+
+    def decode_as(outcomes: Mapping[str, list[float] | Exception]) -> list[Path]:
+        decoder = StandInDecoder(outcomes)
+        stand_in: Decoder = decoder
+        monkeypatch.setattr("mlx_music_similarity.library._library._decoder", stand_in)
+        put_ffmpeg_at("/stand-in/bin/ffmpeg")
+        return decoder.decoded
+
+    return decode_as
 
 
 @pytest.fixture(autouse=True)
@@ -251,8 +312,8 @@ class FakeMethod(Method):
         count = samples.shape[0] // self.length
         return samples[: count * self.length].reshape(count, self.length)
 
-    def compute(self, items: mx.array) -> mx.array:
-        """Multiply every value by `scale`."""
+    def compute(self, items: mx.array, files: Path | None = None) -> mx.array:
+        """Multiply every value by `scale`. No file is needed for that, so `files` is ignored."""
         return items * self.scale
 
     def combine(self, results: mx.array) -> mx.array:
@@ -351,11 +412,13 @@ def before_step(
     """
 
     def before_step(step: str, hook: Callable[[mx.array], object]) -> None:
-        inner: Callable[[Method, mx.array], mx.array] = getattr(FakeMethod, step)
+        inner: Callable[..., mx.array] = getattr(FakeMethod, step)
 
-        def watched(self: Method, array: mx.array) -> mx.array:
+        # The compute step is also given the folder of the method's files, which is passed
+        # on as it came. The hook is given the array alone.
+        def watched(self: Method, array: mx.array, *rest: Path | None) -> mx.array:
             hook(array)
-            return inner(self, array)
+            return inner(self, array, *rest)
 
         monkeypatch.setattr(FakeMethod, step, watched)
 
@@ -393,6 +456,38 @@ def register_method() -> Iterator[Callable[[str, Callable[[], Method]], None]]:
     yield _base.register_method
     _base._makers.clear()
     _base._makers.update(before)
+
+
+@pytest.fixture
+def discogs_effnet_weights(
+    place_file: Callable[[Method, str, bytes], Path], monkeypatch: pytest.MonkeyPatch
+) -> EfficientNetB0:
+    """Put weights drawn at random where Discogs-EffNet looks for its own, and pin it to them.
+
+    The method is pinned to the hash of one file of weights, which no test has. So a network
+    is made with weights drawn at random, and its parameters are written as the file of the
+    method, into the folder of the cache that belongs to the method. Then the description of
+    that file, which the method reads when it is made, is replaced by one with the hash of
+    what was written. Its name and its address stay as they are.
+
+    From then on, until the test ends, a `DiscogsEffnet` finds its file in place and computes
+    with these weights, however it is made: by its class, by its name, or as the default of
+    the package. One that was made before still has the hash it was made with.
+
+    The generator of MLX is seeded first, so the weights are the same on every run.
+
+    The network that was written is returned, holding its values, for a test that wants to
+    know what the method should make of something.
+    """
+    mx.random.seed(0)
+    network = EfficientNetB0()
+    mx.eval(network.parameters())
+    # The helper makes the folder and gives the place of the file. MLX then writes there.
+    path = place_file(DiscogsEffnet(), _weights.WEIGHTS.name, b"")
+    mx.save_safetensors(str(path), dict(flattened_parameters(network)))
+    written = hashlib.sha256(path.read_bytes()).hexdigest()
+    monkeypatch.setattr(_weights, "WEIGHTS", replace(_weights.WEIGHTS, sha256=written))
+    return network
 
 
 # Threads.

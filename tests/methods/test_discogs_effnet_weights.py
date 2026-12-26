@@ -16,6 +16,7 @@ The tests come in six groups, in this order:
 """
 
 import gc
+import re
 import weakref
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future
@@ -165,10 +166,12 @@ def test_weights_are_fetched_from_release_v1_of_the_repository_that_holds_them()
     assert asset.url == ADDRESS
 
 
-def test_hash_of_the_weights_is_a_placeholder_of_64_zeros_until_they_are_published() -> None:
+def test_hash_pinned_for_the_weights_is_64_hexadecimal_digits_that_are_not_all_zeros() -> None:
     [asset] = DiscogsEffnet().assets
 
-    assert asset.sha256 == "0" * 64
+    assert re.fullmatch(r"[0-9a-fA-F]{64}", asset.sha256)
+    # A hash of zeros is what stands in for a hash where there is none to pin.
+    assert asset.sha256 != "0" * 64
 
 
 @pytest.mark.parametrize(
@@ -614,11 +617,12 @@ def test_error_of_an_analysis_without_the_file_gives_its_path_and_how_to_fetch_i
     assert "mlx-music-similarity download discogs-effnet" in message
 
 
-def test_no_file_lets_an_analysis_through_while_the_hash_is_the_placeholder(
+def test_analysis_with_a_file_that_fits_but_has_another_hash_raises_before_anything_is_decoded(
     library: Library, decoded: list[Path], in_the_cache: Path
 ) -> None:
-    # The file fits the network, and the method could load it. But no file has a hash of 64
-    # zeros, so the check that an analysis makes first turns every file away.
+    # The file fits the network, and the method could load it. But its weights were drawn
+    # here, so it has not the hash that is pinned, and the check that an analysis makes first
+    # turns it away.
     write(in_the_cache, fitting_arrays())
 
     with pytest.raises(MissingWeightsError):

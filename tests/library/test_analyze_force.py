@@ -253,7 +253,7 @@ def test_track_keeps_its_old_vector_until_its_new_one_is_ready(
 ) -> None:
     seen: list[list[Match]] = []
     before_each_batch(lambda batch: seen.append(lib.similar("a")))
-    lib.analyze(force=True)
+    lib.analyze(force=True, workers=1)
     assert len(seen) == 3
     check_matches(seen[0], ["b", "c"], [0.96, 0.36])
     check_matches(seen[1], ["c", "b"], [0.64, 0.36])
@@ -277,7 +277,7 @@ def test_no_track_is_pending_at_any_point_of_a_forced_run_with_the_library_metho
 ) -> None:
     seen: list[dict[str | int, Path]] = []
     before_each_batch(lambda batch: seen.append(lib.pending()))
-    lib.analyze(force=True)
+    lib.analyze(force=True, workers=1)
     assert seen == [{}, {}, {}]
 
 
@@ -291,7 +291,7 @@ def test_library_is_valid_at_every_point_of_a_forced_run_with_the_library_method
         checked.append(batch)
 
     before_each_batch(check)
-    lib.analyze(force=True)
+    lib.analyze(force=True, workers=1)
     assert checked == [1, 2, 3]
 
 
@@ -415,7 +415,8 @@ def test_every_old_vector_is_discarded_before_the_first_batch_of_another_method(
 ) -> None:
     seen: list[list[str | int]] = []
     before_each_batch(lambda batch: seen.append(list(lib.pending())))
-    lib.analyze(force=True, method=other)
+    # One worker, so that the batches come one track at a time and in order.
+    lib.analyze(force=True, method=other, workers=1)
     assert seen == [["a", "b", "c"], ["b", "c"], ["c"]]
 
 
@@ -554,7 +555,7 @@ def test_forced_call_with_another_method_leaves_every_old_vector_in_place_withou
 ) -> None:
     put_ffmpeg_at(None)
     with pytest.raises(MissingDependencyError):
-        lib.analyze(force=True, method=other)
+        lib.analyze(force=True, method=other, workers=1)
     check_matches(lib.similar("a"), ["b", "c"], [0.96, 0.36])
     assert lib.pending() == {}
     assert lib.method == method
@@ -589,7 +590,7 @@ def test_error_that_cuts_a_forced_run_short_is_raised_as_it_is(
     error = kind("the batch could not be computed")
     fail_one_and_stop(error)
     with pytest.raises(kind) as raised:
-        lib.analyze(force=True)
+        lib.analyze(force=True, workers=1)
     assert raised.value is error
 
 
@@ -602,7 +603,7 @@ def test_only_the_tracks_finished_have_new_vectors_when_a_forced_run_is_cut_shor
 ) -> None:
     fail_one_and_stop(kind("the batch could not be computed"))
     with pytest.raises(kind):
-        lib.analyze(force=True)
+        lib.analyze(force=True, workers=1)
     check_matches(lib.similar("a"), ["c", "b"], [0.64, 0.36])
 
 
@@ -615,7 +616,7 @@ def test_track_that_failed_before_a_forced_run_was_cut_short_keeps_its_old_vecto
 ) -> None:
     fail_one_and_stop(kind("the batch could not be computed"))
     with pytest.raises(kind):
-        lib.analyze(force=True)
+        lib.analyze(force=True, workers=1)
     check_matches(lib.similar("b"), ["c", "a"], [0.48, 0.36])
 
 
@@ -625,7 +626,7 @@ def test_no_track_is_pending_when_a_forced_run_with_the_library_method_is_cut_sh
 ) -> None:
     fail_one_and_stop(kind("the batch could not be computed"))
     with pytest.raises(kind):
-        lib.analyze(force=True)
+        lib.analyze(force=True, workers=1)
     assert lib.pending() == {}
 
 
@@ -635,7 +636,7 @@ def test_library_keeps_its_method_when_a_forced_run_with_it_is_cut_short(
 ) -> None:
     fail_one_and_stop(kind("the batch could not be computed"))
     with pytest.raises(kind):
-        lib.analyze(force=True)
+        lib.analyze(force=True, workers=1)
     assert lib.method == method
 
 
@@ -648,7 +649,7 @@ def test_library_is_left_valid_when_a_forced_run_with_the_library_method_is_cut_
 ) -> None:
     fail_one_and_stop(kind("the batch could not be computed"))
     with pytest.raises(kind):
-        lib.analyze(force=True)
+        lib.analyze(force=True, workers=1)
     check_bookkeeping(lib)
 
 
@@ -658,8 +659,8 @@ def test_forced_run_that_follows_one_cut_short_makes_the_failed_track_pending_an
 ) -> None:
     fail_one_and_stop(kind("the batch could not be computed"))
     with pytest.raises(kind):
-        lib.analyze(force=True)
-    report = lib.analyze(force=True)
+        lib.analyze(force=True, workers=1)
+    report = lib.analyze(force=True, workers=1)
     assert report.analyzed == ["a", "c"]
     assert list(report.failed) == ["b"]
     assert list(lib.pending()) == ["b"]
@@ -674,7 +675,7 @@ def test_only_the_tracks_finished_are_analysed_when_a_run_with_another_method_is
 ) -> None:
     before_each_batch(raise_at(2, kind("the batch could not be computed")))
     with pytest.raises(kind):
-        lib.analyze(force=True, method=other)
+        lib.analyze(force=True, method=other, workers=1)
     assert list(lib.pending()) == ["b", "c"]
     assert lib.similar("a") == []
 
@@ -685,7 +686,7 @@ def test_library_has_the_other_method_when_a_run_with_it_is_cut_short_after_a_tr
 ) -> None:
     before_each_batch(raise_at(2, kind("the batch could not be computed")))
     with pytest.raises(kind):
-        lib.analyze(force=True, method=other)
+        lib.analyze(force=True, method=other, workers=1)
     assert lib.method == other
 
 
@@ -695,7 +696,7 @@ def test_library_has_no_method_when_a_run_with_another_method_is_cut_short_befor
 ) -> None:
     before_each_batch(raise_at(1, kind("the batch could not be computed")))
     with pytest.raises(kind):
-        lib.analyze(force=True, method=other)
+        lib.analyze(force=True, method=other, workers=1)
     assert list(lib.pending()) == ["a", "b", "c"]
     assert lib.method is None
 
@@ -710,5 +711,5 @@ def test_library_is_left_valid_when_a_forced_run_with_another_method_is_cut_shor
 ) -> None:
     before_each_batch(raise_at(2, kind("the batch could not be computed")))
     with pytest.raises(kind):
-        lib.analyze(force=True, method=other)
+        lib.analyze(force=True, method=other, workers=1)
     check_bookkeeping(lib)

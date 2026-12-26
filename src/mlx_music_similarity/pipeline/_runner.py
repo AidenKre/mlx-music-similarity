@@ -98,8 +98,10 @@ class _Placed[T](NamedTuple):
 
 
 # How many full batches of items the queue takes before the decoding threads have to wait
-# for the computing to catch up. This is a provisional number: the right one has to be found
-# by measuring, which needs a real model to measure with.
+# for the computing to catch up. The bound is there for memory and not for speed: measured,
+# every bound from one batch to none at all gave the same throughput. But when decoding is
+# faster than the network, a queue with no bound would come to hold every track decoded and
+# not yet computed. A few batches is a small amount that keeps that from happening.
 _QUEUED_BATCHES = 4
 
 

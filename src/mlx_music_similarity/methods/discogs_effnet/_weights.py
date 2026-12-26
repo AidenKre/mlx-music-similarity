@@ -20,18 +20,14 @@ from mlx_music_similarity.nn._efficientnet import EfficientNetB0
 # The name of the file, in the folder of the method and where it is published.
 FILE_NAME = "discogs-effnet-bs64-1.safetensors"
 
-# A PLACEHOLDER, and not the hash of any file. The weights are not published yet, so there
-# is no hash to pin. It is to be replaced by the SHA-256 hash of the published file when
-# there is one. Until then no file can pass the check that is made before an analysis, since
-# no file has this hash, and so the method cannot analyse anything outside the tests.
-_PLACEHOLDER_SHA256 = "0" * 64
-
-# The file as the code that fetches and checks files is told of it. A method reads this when
-# it is made, so whatever is here at that moment is what the method declares.
+# The file as the code that fetches and checks files is told of it: where it is published,
+# and the SHA-256 hash of its bytes. Only a file with that hash passes the check that is made
+# before an analysis. A method reads this when it is made, so whatever is here at that moment
+# is what the method declares.
 WEIGHTS = Asset(
     name=FILE_NAME,
     url=f"https://github.com/AidenKre/mlx-discogs-effnet/releases/download/v1/{FILE_NAME}",
-    sha256=_PLACEHOLDER_SHA256,
+    sha256="e5dfd0bcbd5b3032a018227e422e4546e131b99ed1d0907e71fcf787278c3c64",
 )
 
 # What a user is told before the file is fetched.

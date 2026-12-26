@@ -32,6 +32,11 @@ verify = [
     "onnx",
     "onnxruntime",
 ]
+benchmark = [
+    "essentia-tensorflow",
+    "numpy",
+    "onnxruntime",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

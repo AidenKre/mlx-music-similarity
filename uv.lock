@@ -344,6 +344,11 @@ dependencies = [
 ]
 
 [package.dev-dependencies]
+benchmark = [
+    { name = "essentia-tensorflow" },
+    { name = "numpy" },
+    { name = "onnxruntime" },
+]
 dev = [
     { name = "mypy" },
     { name = "pytest" },
@@ -360,6 +365,11 @@ verify = [
 requires-dist = [{ name = "mlx", specifier = ">=0.32.5" }]
 
 [package.metadata.requires-dev]
+benchmark = [
+    { name = "essentia-tensorflow" },
+    { name = "numpy" },
+    { name = "onnxruntime" },
+]
 dev = [
     { name = "mypy", specifier = ">=2.4.1" },
     { name = "pytest", specifier = ">=9.2.0" },

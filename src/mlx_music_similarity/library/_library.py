@@ -383,7 +383,7 @@ class Library:
         return AddReport(added, failed)
 
     def analyze(
-        self, *, workers: int = 1, method: Method | str | None = None, force: bool = False
+        self, *, workers: int = 4, method: Method | str | None = None, force: bool = False
     ) -> AnalyzeReport:
         """Work out a vector for each pending track, or for every track. Nothing is written to disk.
 
@@ -436,7 +436,8 @@ class Library:
         gets to its end, and reports the track, takes its vector away.
 
         Args:
-            workers: How many tracks are read and decoded at the same time.
+            workers: How many tracks are read and decoded at the same time. Four were enough to
+                keep the network busy on the development machine.
             method: What to analyse the tracks with: a method, or the name of one, which
                 stands for that method with its default settings. When it is left out,
                 the method of the library is used, or the default method of the package
@@ -518,7 +519,15 @@ class Library:
                 self._method = chosen
 
         # 6. Do the work.
-        failed = dict(analyze_tracks(tracks, chosen, workers, keep, decode=_decoder, files=files))
+        try:
+            failed = dict(
+                analyze_tracks(tracks, chosen, workers, keep, decode=_decoder, files=files)
+            )
+        finally:
+            # MLX keeps freed buffers and reuses one only for a request of nearly the same
+            # size, so runs over tracks of many lengths fill its cache. Give them back when
+            # the run ends, however it ends.
+            mx.clear_cache()
 
         # 7. Tidy up, and report.
         if force:

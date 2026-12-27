@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="322" viewBox="0 0 720 322" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="This package is 2.5 times as fast as Essentia on one track and 3.3 times on 24 tracks; ONNX Runtime through Core ML runs the network alone 1.9 times as fast">
+<text x="0" y="18" font-size="13" font-weight="600" fill="#f0f6fc">Audio file to vector, one track</text>
+<text x="720" y="18" font-size="12" fill="#9198a1" text-anchor="end">seconds, lower is better</text>
+<line x1="0" y1="27.5" x2="720" y2="27.5" stroke="#3d444d"/>
+<text x="0" y="48" font-size="12" fill="#f0f6fc">This package</text>
+<rect x="180" y="40" width="189.7" height="9" fill="#4493f8"/>
+<text x="377.7" y="48" font-size="12" fill="#f0f6fc">0.32</text>
+<text x="0" y="68" font-size="12" fill="#9198a1">Essentia</text>
+<rect x="180" y="60" width="470.0" height="9" fill="#59636e"/>
+<text x="658.0" y="68" font-size="12" fill="#9198a1">0.79</text>
+<text x="0" y="112" font-size="13" font-weight="600" fill="#f0f6fc">Audio file to vector, 24 tracks</text>
+<text x="720" y="112" font-size="12" fill="#9198a1" text-anchor="end">tracks a second, higher is better</text>
+<line x1="0" y1="121.5" x2="720" y2="121.5" stroke="#3d444d"/>
+<text x="0" y="142" font-size="12" fill="#f0f6fc">This package</text>
+<rect x="180" y="134" width="470.0" height="9" fill="#4493f8"/>
+<text x="658.0" y="142" font-size="12" fill="#f0f6fc">8.1</text>
+<text x="0" y="162" font-size="12" fill="#9198a1">Essentia</text>
+<rect x="180" y="154" width="142.7" height="9" fill="#59636e"/>
+<text x="330.7" y="162" font-size="12" fill="#9198a1">2.5</text>
+<text x="0" y="206" font-size="13" font-weight="600" fill="#f0f6fc">Network alone</text>
+<text x="720" y="206" font-size="12" fill="#9198a1" text-anchor="end">patches a second, higher is better</text>
+<line x1="0" y1="215.5" x2="720" y2="215.5" stroke="#3d444d"/>
+<text x="0" y="236" font-size="12" fill="#9198a1">ONNX Runtime, Core ML</text>
+<rect x="180" y="228" width="470.0" height="9" fill="#59636e"/>
+<text x="658.0" y="236" font-size="12" fill="#9198a1">5,483</text>
+<text x="0" y="256" font-size="12" fill="#f0f6fc">This package</text>
+<rect x="180" y="248" width="254.0" height="9" fill="#4493f8"/>
+<text x="442.0" y="256" font-size="12" fill="#f0f6fc">2,963</text>
+<text x="0" y="276" font-size="12" fill="#9198a1">ONNX Runtime, CPU</text>
+<rect x="180" y="268" width="93.3" height="9" fill="#59636e"/>
+<text x="281.3" y="276" font-size="12" fill="#9198a1">1,088</text>
+<text x="0" y="296" font-size="12" fill="#9198a1">Essentia</text>
+<rect x="180" y="288" width="69.0" height="9" fill="#59636e"/>
+<text x="257.0" y="296" font-size="12" fill="#9198a1">805</text>
+</svg>
